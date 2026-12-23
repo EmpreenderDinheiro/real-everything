@@ -28,6 +28,21 @@ export interface Binding {
   scope: Scope;
 }
 
+/** Names whose object an expression may evaluate to: `a`, `b || {}`, `c = a`, `test ? a : b`, `(0, a)`. */
+function heldNames(value: Node | null): string[] {
+  const names: string[] = [];
+  const pending: (Node | null | undefined)[] = [value];
+  while (pending.length > 0) {
+    const node = pending.pop();
+    if (node?.type === "Identifier") names.push(node.name);
+    else if (node?.type === "LogicalExpression") pending.push(node.left, node.right);
+    else if (node?.type === "ConditionalExpression") pending.push(node.consequent, node.alternate);
+    else if (node?.type === "AssignmentExpression") pending.push(node.right);
+    else if (node?.type === "SequenceExpression") pending.push(node.expressions.at(-1));
+  }
+  return names;
+}
+
 export class Scope {
   readonly node: Node;
   readonly parent: Scope | null;
@@ -143,7 +158,7 @@ export function buildScopes(ast: Program): ScopeTree {
       if (value || extra.uncertain) assignments.push({ name: declaration.name, value: extra.uncertain ? null : value, path: extra.path ?? [], scope, valueScope: extra.valueScope ?? scope });
       return;
     }
-    scope.bindings.set(declaration.name, { name: declaration.name, kind, declaration, value, valueScope: scope, uncertain: false, mutated: false, path: [], parameter: null, imported: null, scope, ...extra, aliases: value?.type === "Identifier" ? [{ name: value.name, scope: extra.valueScope ?? scope }] : [] });
+    scope.bindings.set(declaration.name, { name: declaration.name, kind, declaration, value, valueScope: scope, uncertain: false, mutated: false, path: [], parameter: null, imported: null, scope, ...extra, aliases: heldNames(value).map((name) => ({ name, scope: extra.valueScope ?? scope })) });
   };
   const functionScope = (scope: Scope): Scope => {
     let current = scope;
@@ -252,7 +267,7 @@ export function buildScopes(ast: Program): ScopeTree {
   for (const { name, value, path, scope, valueScope } of assignments) {
     const binding = scope.lookup(name);
     if (!binding) continue;
-    if (value?.type === "Identifier") binding.aliases.push({ name: value.name, scope: valueScope });
+    for (const held of heldNames(value)) binding.aliases.push({ name: held, scope: valueScope });
     if (binding.uncertain) continue;
     if (value === null || binding.value !== null || binding.imported) {
       binding.uncertain = true;
