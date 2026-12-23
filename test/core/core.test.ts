@@ -99,6 +99,8 @@ test("redaction finds secrets inside longer runs", () => {
   }
   assert.equal(redact("https://user:p@ss@host/x"), "https://[redacted]@host/x");
   assert.equal(redact("https://host/@user and https://host?mail=a@b.c"), "https://host/@user and https://host?mail=a@b.c");
+  assert.equal(redact("postgres://user:pa#ss?`1234@host/db"), "postgres://[redacted]@host/db");
+  for (const harmless of ["sk_X509_NAME_ENTRY_pop_free", "css/sk-loading-spinner-container.css", "lang-sk-translations-bundle.js", 'credentials:"same-origin"', "cancellationToken=createSource()"]) assert.equal(redact(harmless), harmless);
   assert.equal(redact("task-manager-with-a-long-name"), "task-manager-with-a-long-name");
   const started = performance.now();
   for (const unit of ["://", "://a:", "eyJ-", "-eyJaaaaaaaa", ".eyJaaaaaaaa", "sk-", "-xoxb-"]) redact(unit.repeat(Math.ceil(1_000_000 / unit.length)));
