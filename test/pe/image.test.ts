@@ -103,6 +103,14 @@ test("manifests in UTF-16 are read", () => {
   assert.equal(facts.uiAccess, true);
 });
 
+test("hostile manifests are read in linear time", { timeout: 10_000 }, () => {
+  const size = 1024 * 1024;
+  for (const piece of ["<!--", "<a:", "<dpiAware", "<supportedOS Id", "<requestedExecutionLevel level ", " "]) {
+    readManifest(Buffer.from(piece.repeat(Math.ceil(size / piece.length))));
+  }
+  readManifest(Buffer.from(`<supportedOS Id${" ".repeat(size)}<requestedExecutionLevel level${" ".repeat(size)}`));
+});
+
 test("rejects what is not a PE file", () => {
   for (const bytes of [Buffer.alloc(0), Buffer.from("MZ"), Buffer.alloc(128), Buffer.concat([Buffer.from("MZ"), Buffer.alloc(126, 0xff)])]) {
     assert.throws(() => parsePe(bytes), { code: "not_pe" });

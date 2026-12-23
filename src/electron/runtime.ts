@@ -11,6 +11,7 @@ const CHUNK_BYTES = 4 * 1024 * 1024;
 const MAX_WIRES = 32;
 const MAX_VERSIONS = 20;
 const MAX_WALK = 200_000;
+const MAX_PACKAGE_BYTES = 1024 * 1024;
 
 export interface BinaryFacts {
   wires: FuseWire[];
@@ -113,7 +114,8 @@ async function programs(directory: string, accept: (name: string, file: string) 
 }
 
 async function describeBundle(policy: Policy, root: string, chosen: string | null): Promise<Installation> {
-  const found = await programs(path.join(root, "Contents", "MacOS"), async () => true);
+  // Resolved first: a linked folder inside the bundle must not lead outside the read roots.
+  const found = await programs(await resolveReadable(policy, path.join(root, "Contents", "MacOS")), async () => true);
   const executable = chosen ?? found[0];
   if (!executable) throw new RevError("not_found", "The application bundle has no executable.");
   const framework = path.join(root, "Contents", "Frameworks", "Electron Framework.framework", "Electron Framework");
@@ -166,7 +168,7 @@ function appInfo(text: string): AppInfo {
   const parsed: unknown = JSON.parse(text);
   const field = (key: string): string | null => {
     const value = parsed !== null && typeof parsed === "object" ? (parsed as Record<string, unknown>)[key] : undefined;
-    return typeof value === "string" ? excerpt(value, 120) : null;
+    return typeof value === "string" ? excerpt(value.slice(0, 500), 120) : null;
   };
   return { name: field("name"), productName: field("productName"), version: field("version"), main: field("main") };
 }
@@ -222,10 +224,12 @@ export async function readResources(policy: Policy, directory: string, limitatio
   await attempt("package.json", async () => {
     if (result.asar) {
       await withSource(policy, asar, async (source) => {
+        const manifest = source.files.find((file) => file.path === "package.json");
+        if (manifest && manifest.size > MAX_PACKAGE_BYTES) throw new RevError("too_large", "It is larger than any real package.json.");
         result.app = appInfo(await source.readText("package.json"));
       });
     } else if ((await kindAt(path.join(directory, "app"))) === "directory") {
-      result.app = appInfo((await readTarget(policy, path.join(directory, "app", "package.json"), 1024 * 1024)).bytes.toString("utf8"));
+      result.app = appInfo((await readTarget(policy, path.join(directory, "app", "package.json"), MAX_PACKAGE_BYTES)).bytes.toString("utf8"));
     } else limitations.push("No app.asar or app directory was found, so the application's own name and version are unknown.");
   });
   await attempt("app.asar.unpacked", async () => {
@@ -236,7 +240,7 @@ export async function readResources(policy: Policy, directory: string, limitatio
     const file = path.join(directory, "app-update.yml");
     if ((await kindAt(file)) !== "file") return;
     const text = (await readTarget(policy, file, 64 * 1024)).bytes.toString("utf8");
-    const value = (key: string): string | null => new RegExp(`^${key}:[ \\t]*["']?([\\w.-]{1,40})["']?[ \\t\\r]*$`, "m").exec(text)?.[1] ?? null;
+    const value = (key: string): string | null => new RegExp(`^${key}:[ \\t]{0,80}["']?([\\w.-]{1,40})["']?[ \\t\\r]{0,80}$`, "m").exec(text)?.[1] ?? null;
     result.update = { provider: value("provider"), channel: value("channel") };
   });
   return result;

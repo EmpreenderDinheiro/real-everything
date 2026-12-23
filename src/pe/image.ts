@@ -413,7 +413,7 @@ function decodeXml(data: Buffer): string {
   return data.toString("utf8");
 }
 
-/** Picks a few facts out of an application manifest without a full XML parser. */
+/** Picks a few facts out of an application manifest without a full XML parser. Every repetition is bounded. */
 export function readManifest(data: Buffer): PeManifest {
   const xml = decodeXml(data).replace(/<!--[\s\S]*?(?:-->|$)/g, "");
   const tag = (name: string): string | undefined => new RegExp(`<(?:[\\w.-]{1,40}:)?${name}\\b([^<>]{0,500})>`).exec(xml)?.[1];
@@ -422,13 +422,13 @@ export function readManifest(data: Buffer): PeManifest {
     return match ? excerpt(match[1] as string, 80) : null;
   };
   const attribute = (attributes: string | undefined, name: string): string | null => {
-    const match = attributes === undefined ? null : new RegExp(`\\b${name}\\s*=\\s*["']([^"']{0,100})["']`).exec(attributes);
+    const match = attributes === undefined ? null : new RegExp(`\\b${name}\\s{0,8}=\\s{0,8}["']([^"']{0,100})["']`).exec(attributes);
     return match ? (match[1] as string) : null;
   };
   const level = tag("requestedExecutionLevel");
   const uiAccess = attribute(level, "uiAccess");
   const supported = new Set<string>();
-  for (const match of xml.matchAll(/<(?:[\w.-]{1,40}:)?supportedOS\b[^<>]{0,100}?\bId\s*=\s*["']\{([0-9a-fA-F-]{36})\}["']/g)) {
+  for (const match of xml.matchAll(/<(?:[\w.-]{1,40}:)?supportedOS\b[^<>]{0,100}?\bId\s{0,8}=\s{0,8}["']\{([0-9a-fA-F-]{36})\}["']/g)) {
     const id = (match[1] as string).toLowerCase();
     supported.add(SUPPORTED_OS[id] ?? `{${id}}`);
     if (supported.size >= 16) break;

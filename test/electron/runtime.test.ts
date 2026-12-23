@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { symlink } from "node:fs/promises";
 import path from "node:path";
 import { test } from "node:test";
 import { UNRESTRICTED } from "../../src/core/policy.ts";
@@ -103,6 +104,13 @@ test("reports unknown schemas, extra fuses and stray sentinels", async (t) => {
   assert.deepEqual(extra.data.fuseWires[0].fuses.at(-1), { index: 10, name: null, state: "on" });
   assert.ok(extra.limitations.some((text) => text.includes("3 more time")));
   assert.ok(extra.limitations.some((text) => text.includes("by index only")));
+});
+
+test("a linked folder in a bundle does not escape the read roots", async (t) => {
+  const root = await writeTree(await tempDir(t), { "in/Demo.app/Contents/Info.plist": "x", "out/Demo": "MZ" });
+  await symlink(path.join(root, "out"), path.join(root, "in", "Demo.app", "Contents", "MacOS"), "junction");
+  const policy = { readRoots: [path.join(root, "in")], writeRoots: [] };
+  await assert.rejects(electronRuntime.run({ target: path.join(root, "in", "Demo.app") }, { policy }), { code: "outside_roots" });
 });
 
 test("parses inherit and rejects malformed wires", () => {
