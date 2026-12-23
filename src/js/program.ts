@@ -19,6 +19,8 @@ export interface Resolved {
 export type StaticText = (string | null)[];
 
 const MAX_HOPS = 24;
+const MAX_STEPS = 500;
+const MAX_TEXT = 8192;
 
 /** Files parsed together, so a name imported from another chunk can be followed to its definition. */
 export class JsProgram {
@@ -108,8 +110,8 @@ export class JsProgram {
           const isRequire = node.callee.name === "require" ? callee === null : callee?.binding.value !== null && callee !== null && isCreateRequire(callee.binding.value as Node);
           return isRequire ? { source: first.value.replace(/^node:/, ""), path: [] } : null;
         }
-        // __toESM(require("electron")) and similar wrappers pass the module through.
-        return node.callee.type === "Identifier" && first.type === "CallExpression" && node.arguments.length <= 2 ? this.packageMember(module, scope, first, hops + 1) : null;
+        const passesThrough = node.callee.type === "Identifier" && first.type === "CallExpression" && this.isInterop(module, scope, node.callee);
+        return passesThrough ? this.packageMember(module, scope, first, hops + 1) : null;
       }
       case "SequenceExpression":
         return this.packageMember(module, scope, node.expressions.at(-1) as Node, hops + 1);
@@ -121,6 +123,14 @@ export class JsProgram {
     }
   }
 
+  /** __toESM(require("electron")) and its relatives return the module; any other function may not. */
+  private isInterop(module: Module, scope: Scope, callee: Node & { type: "Identifier" }): boolean {
+    if (/^_*(?:toESM|toModule|interopRequire(?:Default|Wildcard)|interopNamespace\w*|importStar|importDefault)$/.test(callee.name)) return true;
+    // Minified helpers lose their name but still test this flag.
+    const helper = this.functionOf(module, scope, callee);
+    return helper !== null && helper.node.end - helper.node.start < 2000 && helper.module.code.slice(helper.node.start, helper.node.end).includes("__esModule");
+  }
+
   /** `electronMember(...)` is "ipcMain.handle" for any spelling that reaches it, else null. */
   electronMember(module: Module, scope: Scope, node: Node): string | null {
     const member = this.packageMember(module, scope, node);
@@ -128,49 +138,56 @@ export class JsProgram {
   }
 
   /** The function an expression refers to, following names and imports. */
-  functionOf(module: Module, scope: Scope, node: Node): { module: Module; scope: Scope; node: FunctionNode } | null {
+  functionOf(module: Module, scope: Scope, node: Node, hops = 0): { module: Module; scope: Scope; node: FunctionNode } | null {
     if (isFunctionNode(node)) return { module, scope, node };
-    if (node.type !== "Identifier") return null;
+    if (node.type !== "Identifier" || hops > MAX_HOPS) return null;
     const resolved = this.resolve(module, scope, node.name);
     const value = resolved?.binding.value;
-    if (!resolved || !value || resolved.binding.path.length > 0 || (value.type === "Identifier" && value.name === node.name)) return null;
-    return this.functionOf(resolved.module, resolved.binding.scope, value);
+    if (!resolved || !value || resolved.binding.path.length > 0) return null;
+    return this.functionOf(resolved.module, resolved.binding.scope, value, hops + 1);
   }
 
   /** Text an expression evaluates to without running it; null when nothing about it is known. */
-  text(module: Module, scope: Scope, node: Node, hops = 0): StaticText | null {
-    if (hops > MAX_HOPS) return null;
+  text(module: Module, scope: Scope, node: Node): StaticText | null {
+    return this.evaluate(module, scope, node, 0, { left: MAX_STEPS })?.parts ?? null;
+  }
+
+  /** `isString` matters for `+`, which adds numbers. The budget bounds chains that multiply at every level. */
+  private evaluate(module: Module, scope: Scope, node: Node, hops: number, budget: { left: number }): { parts: StaticText; isString: boolean } | null {
+    budget.left -= 1;
+    if (hops > MAX_HOPS || budget.left < 0) return null;
+    const next = (value: Node, from: Module = module, within: Scope = scope) => this.evaluate(from, within, value, hops + 1, budget);
+    const string = (parts: StaticText) => {
+      const joined = joinText(parts);
+      return joined.reduce((length, part) => length + (part?.length ?? 0), 0) > MAX_TEXT ? null : { parts: joined, isString: true };
+    };
     switch (node.type) {
       case "Literal":
-        return typeof node.value === "string" || typeof node.value === "number" ? [String(node.value)] : null;
-      case "TemplateLiteral": {
-        const parts: StaticText = [];
-        node.quasis.forEach((quasi, index) => {
-          parts.push(quasi.value.cooked ?? quasi.value.raw);
+        return typeof node.value === "string" ? { parts: [node.value], isString: true } : typeof node.value === "number" ? { parts: [String(node.value)], isString: false } : null;
+      case "TemplateLiteral":
+        return string(node.quasis.flatMap((quasi, index) => {
           const expression = node.expressions[index];
-          if (expression) parts.push(...(this.text(module, scope, expression, hops + 1) ?? [null]));
-        });
-        return joinText(parts);
-      }
+          return [quasi.value.cooked ?? quasi.value.raw, ...(expression ? (next(expression)?.parts ?? [null]) : [])];
+        }));
       case "BinaryExpression": {
         if (node.operator !== "+" || node.left.type === "PrivateIdentifier") return null;
-        const left = this.text(module, scope, node.left, hops + 1);
-        const right = this.text(module, scope, node.right, hops + 1);
-        return left || right ? joinText([...(left ?? [null]), ...(right ?? [null])]) : null;
+        const left = next(node.left);
+        const right = next(node.right);
+        return left?.isString || right?.isString ? string([...(left?.parts ?? [null]), ...(right?.parts ?? [null])]) : null;
       }
       case "Identifier": {
         const resolved = this.resolve(module, scope, node.name);
         if (!resolved?.binding.value || resolved.binding.path.length > 0) return null;
-        return this.text(resolved.module, resolved.binding.scope, resolved.binding.value, hops + 1);
+        return next(resolved.binding.value, resolved.module, resolved.binding.scope);
       }
       case "MemberExpression": {
         const key = propertyName(node);
         if (key === null || node.object.type !== "Identifier") return null;
         const resolved = this.resolve(module, scope, node.object.name);
         const object = resolved?.binding.value;
-        if (!resolved || object?.type !== "ObjectExpression" || resolved.binding.path.length > 0) return null;
+        if (!resolved || object?.type !== "ObjectExpression" || resolved.binding.path.length > 0 || resolved.binding.mutated) return null;
         const property = objectProperty(object, key);
-        return property && this.text(resolved.module, resolved.binding.scope, property, hops + 1);
+        return property && next(property, resolved.module, resolved.binding.scope);
       }
       default:
         return null;
@@ -211,13 +228,18 @@ export function propertyName(node: Node & { type: "MemberExpression" }): string 
   return null;
 }
 
-/** The value of a plainly named property; later duplicates win, as they do at run time. */
+/** The value a property is written with; null when a later spread, computed key or accessor could replace it. */
 export function objectProperty(object: Node & { type: "ObjectExpression" }, name: string): Node | null {
   let found: Node | null = null;
   for (const property of object.properties) {
-    if (property.type !== "Property" || property.computed) continue;
-    const key = property.key.type === "Identifier" ? property.key.name : property.key.type === "Literal" ? String(property.key.value) : null;
-    if (key === name) found = property.value;
+    if (property.type === "SpreadElement") {
+      found = null;
+      continue;
+    }
+    const { key } = property;
+    const text = !property.computed && key.type === "Identifier" ? key.name : key.type === "Literal" ? String(key.value) : key.type === "TemplateLiteral" && key.expressions.length === 0 ? (key.quasis[0]?.value.cooked ?? null) : null;
+    if (text === name) found = property.kind === "init" ? property.value : null;
+    else if (text === null) found = null;
   }
   return found;
 }

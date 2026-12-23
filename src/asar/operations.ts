@@ -107,9 +107,14 @@ export const asarExtract = defineOperation({
         if (entry.sha256 && createHash("sha256").update(content).digest("hex") !== entry.sha256) {
           limitations.push(`Hash differs from the archive header: ${entry.path}`);
         }
-        const destination = path.join(output, ...entry.path.split("/"));
-        await mkdir(path.dirname(destination), { recursive: true });
-        await writeFile(destination, content, { flag: "wx" });
+        try {
+          const destination = path.join(output, ...entry.path.split("/"));
+          await mkdir(path.dirname(destination), { recursive: true });
+          await writeFile(destination, content, { flag: "wx" });
+        } catch (error) {
+          limitations.push(`Could not write ${entry.path}: ${errorMessage(error)}`);
+          continue;
+        }
         written.add(key);
         bytes += content.length;
       }
