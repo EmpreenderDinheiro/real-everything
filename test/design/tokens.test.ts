@@ -243,3 +243,48 @@ test("long conditions that differ only at the end stay apart", async (t) => {
   assert.equal(data.colors.find((c: any) => c.value === "#111111").count, 1);
   assert.equal(data.colors.find((c: any) => c.value === "#222222").count, 0);
 });
+
+test("conditions that differ after a long start or at a deep level stay apart", async (t) => {
+  const long = `(min-width: ${"9".repeat(300)}px)`;
+  const deep = "@media (min-width: 1px){".repeat(8);
+  const block = (value: string) => `{:root{--g:${value}}.a{gap:var(--g)}}`;
+  const [cut, nested] = await Promise.all([
+    tokens(t, { "a.css": `@media ${long} and (p1)${block("1px")}@media ${long} and (p2)${block("2px")}` }),
+    tokens(t, { "a.css": `${deep}@media (p1)${block("1px")}@media (p2){@media (p3)${block("2px")}@media (p4)${block("3px")}}${"}".repeat(8)}` }),
+  ]);
+  const gaps = (data: any) => JSON.stringify(data).match(/"value":"[123]px","count":\d+/g)?.sort();
+  assert.deepEqual(gaps(cut.data), ['"value":"1px","count":1', '"value":"2px","count":1']);
+  assert.deepEqual(gaps(nested.data), ['"value":"1px","count":1', '"value":"2px","count":1', '"value":"3px","count":1']);
+});
+
+test("chains that lead nowhere are given up, for one value and for all of them", async (t) => {
+  const filler = " a".repeat(1900);
+  const chain = Array.from({ length: 12 }, (_, index) => `--c${index}:var(--c${index + 1},var(--c${index + 1}))${filler}`).join(";");
+  const css = (rules: number) => `:root{${chain};--ok:4px}${".a{--z:1;gap:var(--c0)}".repeat(rules)}.b{gap:var(--ok)}`;
+  const started = Date.now();
+  const { data, limitations } = await tokens(t, { "a.css": css(1500) });
+  assert.ok(Date.now() - started < 15_000, `${Date.now() - started} ms`);
+  assert.ok(limitations.some((line) => /^15\d\d declarations have a value .* too long to follow/.test(line)));
+  assert.match(JSON.stringify(data), /"value":"4px","count":1/);
+});
+
+test("a value given up at a limit is counted, and its fallback is not taken for it", async (t) => {
+  const chain = (length: number, end: string, extra = "") => `${Array.from({ length }, (_, index) => `--c${index}:var(--c${index + 1}${extra})`).join(";")};--c${length}:${end}`;
+  const long = Array.from({ length: 14 }, (_, index) => `0 ${index}px ${index}px 1px rgb(0 0 0 / 0.${index + 10})`).join(",");
+  const cases = [
+    `:root{${chain(8, "4px", `,${" a".repeat(1900)}`)}}.a{gap:var(--c0,9px)}`,
+    `:root{${chain(40, "4px")}}.a{gap:var(--c0,9px)}`,
+    `:root{--s:${long}}.a{box-shadow:var(--s, 0 0 9px red)}`,
+    `:root{${chain(40, "4px")}}.a{padding:var(--c0) var(--tw-p)}`,
+  ];
+  const results = await Promise.all(cases.map((css) => tokens(t, { "a.css": css })));
+  for (const { data, limitations } of results) {
+    assert.deepEqual([...data.spacing, ...data.shadows], []);
+    assert.ok(limitations.some((line) => line.includes("too long to follow")));
+    assert.ok(!limitations.some((line) => line.includes("with no value in their rule")));
+  }
+  // A missing name and a cycle do take the fallback.
+  const { data, limitations } = await tokens(t, { "a.css": ":root{--x:var(--y);--y:var(--x)}.a{gap:var(--x,9px)}.b{gap:var(--none,9px)}" });
+  assert.equal(data.spacing.find((row: any) => row.value === "9px").count, 2);
+  assert.ok(!limitations.some((line) => line.includes("too long to follow")));
+});

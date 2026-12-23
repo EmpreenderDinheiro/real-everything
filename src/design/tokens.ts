@@ -159,12 +159,14 @@ function levelInside(outer: Level, node: postcss.Container | postcss.Document): 
     // The outermost colour scheme is the one that counts.
     if (scheme) return outer.place.scheme === "" ? { ...outer, place: { ...outer.place, scheme } } : outer;
     const conditional = (/^(?:media|container)$/i.test(at.name) && !/^\s*(?:screen|all)\s*$/i.test(at.params)) || (/^supports$/i.test(at.name) && /(?:^|[\s(])not[\s(]/i.test(at.params));
-    if (!conditional || outer.conditions > MAX_CONDITIONS) return outer;
-    const next = outer.conditions === MAX_CONDITIONS ? "…" : `@${at.name.toLowerCase()} ${at.params.slice(0, 200)}`;
-    const join = (before: string): string => (before === "" ? next : `${before} ${next}`);
-    let condition = join(outer.place.condition);
+    if (!conditional) return outer;
+    const join = (before: string, next: string): string => (before === "" ? next : `${before} ${next}`);
+    const name = `@${at.name.toLowerCase()}`;
+    // Only the label is cut. The key covers all of every condition, so that two that differ anywhere stay apart.
+    let { condition } = outer.place;
+    if (outer.conditions <= MAX_CONDITIONS) condition = join(condition, outer.conditions === MAX_CONDITIONS ? "…" : `${name} ${at.params.slice(0, MAX_CONDITION)}`);
     if (condition.length > MAX_CONDITION) condition = `${condition.slice(0, MAX_CONDITION)}…`;
-    let conditionKey = join(outer.place.conditionKey);
+    let conditionKey = join(outer.place.conditionKey, `${name} ${at.params}`);
     if (conditionKey.length > MAX_CONDITION) conditionKey = createHash("sha256").update(conditionKey).digest("base64");
     return { ...outer, conditions: outer.conditions + 1, place: { ...outer.place, condition, conditionKey } };
   }
@@ -207,25 +209,38 @@ function tablesFor(place: Place): string[] {
 
 /* ---- var() ---- */
 
-/** Follows var() chains. A visited set stops cycles and a step budget stops exponential expansion. */
-export function resolver(): (value: string, context: Context) => string | null {
+/** Characters of var() text that may be read for one value, and for all values together. */
+const MAX_VALUE_TEXT = 20_000;
+const MAX_TOTAL_TEXT = 200_000_000;
+/** What starting to parse a text costs, however short it is. */
+const STEP_COST = 100;
+
+/** Given up at a limit. It has a value, so neither a fallback nor "not defined" may stand in for it. */
+const CUT = Symbol("cut");
+type Resolved = string | typeof CUT | null;
+
+/** Follows var() chains. A visited set stops cycles, and budgets stop exponential expansion and hopeless chains. */
+export function resolver(): (value: string, context: Context) => Resolved {
   const memo = new Map<string, string>();
   /** Whole values, failures included, so a hopeless chain used by many rules is followed once. */
-  const results = new Map<string, string | null>();
-  const resolve = (value: string, context: Context): string | null => {
+  const results = new Map<string, Resolved>();
+  let total = MAX_TOTAL_TEXT;
+  const resolve = (value: string, context: Context): Resolved => {
     let budget = 200;
+    let characters = MAX_VALUE_TEXT;
     const visiting = new Set<string>();
-    const expand = (text: string): string | null => {
-      if (!text.includes("var(")) return text.length > MAX_VALUE ? null : text;
-      if (text.length > 4000 || budget-- <= 0) return null;
+    const expand = (text: string): Resolved => {
+      if (!text.includes("var(")) return text.length > MAX_VALUE ? CUT : text;
+      if (text.length > 4000 || budget-- <= 0 || (characters -= text.length) < 0 || (total -= text.length + STEP_COST) < 0) return CUT;
       const parsed = valueParser(text);
       let failed = false;
+      let cut = false;
       parsed.walk((node) => {
-        if (failed || node.type !== "function" || node.value.toLowerCase() !== "var") return;
+        if (failed || cut || node.type !== "function" || node.value.toLowerCase() !== "var") return;
         const name = node.nodes[0]?.value ?? "";
         const comma = node.nodes.findIndex((part) => part.type === "div" && part.value === ",");
         const fallback = comma < 0 ? null : valueParser.stringify(node.nodes.slice(comma + 1));
-        let result: string | null = null;
+        let result: Resolved = null;
         const key = `${context.key}\n${name}`;
         const known = memo.get(key);
         const next = known === undefined ? context.get(name) : undefined;
@@ -235,14 +250,22 @@ export function resolver(): (value: string, context: Context) => string | null {
           return false;
         }
         if (known !== undefined) result = known;
-        else if (next !== undefined && !visiting.has(name) && visiting.size < 32) {
+        else if (next !== undefined && !visiting.has(name)) {
+          if (visiting.size >= 32) {
+            cut = true;
+            return false;
+          }
           visiting.add(name);
           result = expand(next);
           visiting.delete(name);
           // Only successes are remembered: a failure may depend on the path taken.
-          if (result !== null) memo.set(key, result);
+          if (typeof result === "string") memo.set(key, result);
         }
         if (result === null && fallback !== null) result = expand(fallback);
+        if (result === CUT) {
+          cut = true;
+          return false;
+        }
         if (result === null) {
           failed = true;
           return false;
@@ -250,14 +273,15 @@ export function resolver(): (value: string, context: Context) => string | null {
         Object.assign(node, { type: "word", value: result, nodes: undefined });
         return false;
       });
+      if (cut) return CUT;
       if (failed) return null;
       const result = parsed.toString().trim();
-      return result.length > MAX_VALUE ? null : result;
+      return result.length > MAX_VALUE ? CUT : result;
     };
     return expand(value);
   };
   return (value, context) => {
-    if (!value.includes("var(")) return value.length > MAX_VALUE ? null : value;
+    if (!value.includes("var(")) return value.length > MAX_VALUE ? CUT : value;
     const key = `${context.key}\n${value}`;
     let result = results.get(key);
     if (result === undefined) results.set(key, (result = resolve(value, context)));
@@ -658,6 +682,7 @@ export const designTokens = defineOperation({
       }
 
       const resolve = resolver();
+      let tooLong = 0;
 
       interface PropertyRow { scope: string; name: string; value: string; kind: TokenKind; resolved: boolean; count: number; evidence: Evidence }
       const properties: PropertyRow[] = [];
@@ -666,7 +691,9 @@ export const designTokens = defineOperation({
       let unlisted = 0;
       for (const definition of definitions) {
         if (definition.name.startsWith("--tw-")) continue;
-        const full = resolve(definition.raw, definition.context);
+        const resolved = resolve(definition.raw, definition.context);
+        if (resolved === CUT) tooLong += 1;
+        const full = resolved === CUT ? null : resolved;
         const value = shown(full ?? definition.raw);
         const name = printable(definition.name, 80);
         if (value === null || name === null || (full !== null && KEYWORD.test(full))) continue;
@@ -698,6 +725,10 @@ export const designTokens = defineOperation({
 
       for (const use of uses) {
         const value = resolve(use.value, use.context);
+        if (value === CUT) {
+          tooLong += 1;
+          continue;
+        }
         if (value === null) {
           // Unresolved Tailwind plumbing is expected and says nothing about the design.
           if (!use.value.includes("--tw-")) measures.unresolved += 1;
@@ -721,6 +752,7 @@ export const designTokens = defineOperation({
       if (all.length > selected.length) limitations.push(`${all.length - selected.length} stylesheets or pages under node_modules were not read; set include_node_modules to read them.`);
       if (files.length === 0) limitations.push("No CSS files or style blocks in the target.");
       if (measures.unresolved > 0) limitations.push(`${measures.unresolved} declarations use a var() with no value in their rule, theme or :root, or in a cycle, and were not measured.`);
+      if (tooLong > 0) limitations.push(`${tooLong} declarations have a value of over ${MAX_VALUE} characters or a var() chain that is too long to follow, and were not measured.`);
       if (measures.longCalc > 0) limitations.push(`${measures.longCalc} computed lengths are too long to report and were not measured.`);
       if (firstThemeOnly > 0) limitations.push(`${firstThemeOnly} declarations under lists of themes are recorded under the first theme only: copies for the others stop at ${MAX_THEME_COPIES}.`);
       if (unlisted > 0) limitations.push(`customProperties stops at ${MAX_PROPERTY_ROWS} rows: ${unlisted} further definitions are left out, of it and of the colour definition counts.`);
