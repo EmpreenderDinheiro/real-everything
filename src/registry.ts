@@ -4,6 +4,7 @@ import { electronIpc } from "./electron/ipc.ts";
 import { electronRuntime } from "./electron/operations.ts";
 import { electronSurface } from "./electron/surface.ts";
 import { ledgerDiff, ledgerParity, ledgerRender, ledgerValidate } from "./ledger/operations.ts";
+import { nativeBackends, nativeQuery } from "./native/operations.ts";
 import { peInspect, peScan } from "./pe/operations.ts";
 
 /** Every operation, exposed identically by the CLI and the MCP server. */
@@ -19,4 +20,6 @@ export const operations: readonly Operation[] = [
   ledgerRender,
   ledgerParity,
   ledgerDiff,
+  nativeBackends,
+  nativeQuery,
 ];
