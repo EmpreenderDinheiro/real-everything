@@ -195,6 +195,20 @@ test("redaction cannot open a code span, and a value that is secret next to its 
   assert.match(text, /`320 px`/);
 });
 
+test("secrets behind long gaps or next to a measure's name are hidden everywhere", async (t) => {
+  const root = await tempDir(t);
+  const make = (secret: string) => JSON.stringify(ledger([feature("a", { description: `password:${" ".repeat(12)}${secret}`, measures: [{ name: `password${" ".repeat(9)}`, value: secret }, { name: "Width", value: secret.slice(-1) }] })]));
+  await writeTree(root, { "old.json": make("hunter2hunter2"), "new.json": make("hunter3hunter3") });
+  const at = (name: string): string => path.join(root, name);
+  await ledgerRender.run({ ledger: at("old.json"), output: at("old.md") }, context);
+  assert.doesNotMatch(await readFile(at("old.md"), "utf8"), /hunter/);
+  const { data, limitations } = await ledgerDiff.run({ before: at("old.json"), after: at("new.json"), evidence: false }, context);
+  assert.doesNotMatch(JSON.stringify(data), /hunter/);
+  const { changed } = data as { changed: { changes: { path: string }[] }[] };
+  assert.deepEqual(changed.map((item) => item.changes.map((change) => change.path)), [["/measures/Width/value"]]);
+  assert.match(limitations.join(), /^1 features also changed/);
+});
+
 test("application text cannot become HTML, structure or links", () => {
   const text = renderLedger(parse(ledger([feature("x", { evidence: [{ file: "a``<img src=x onerror=alert(1)>``b.js" }] })])));
   assert.match(text, /``` a``<img src=x onerror=alert\(1\)>``b\.js ```/);
@@ -246,6 +260,23 @@ test("finds copies written with escapes and character references", async () => {
     assert.match(limitations.join("\n"), /when tags stand between its words/);
     assert.equal(/not decoded.*&toString;/.test(limitations.join("\n")), file === "a.html");
   }
+});
+
+test("decoding stays fast and small on hostile text, and works across pieces", async () => {
+  const copied = "Suas notas não estão disponíveis agora neste computador antigo";
+  const written = String.raw`"Suas notas n\xE3o est\xE3o dispon\u00edveis agora neste computador antigo"`;
+  const start = performance.now();
+  for (const source of [
+    memorySource({ "a.txt": `a${"\u0301\u0316".repeat(500_000)}`, "b.js": written }),
+    memorySource({ "a.js": `${"\\a".repeat(8_000_000)} ${written}` }),
+    // The passage starts in one piece and ends in the next, wherever the cut falls.
+    memorySource({ "a.js": `${"x ".repeat(524_288 - 20)}${written}` }),
+    memorySource({ "a.js": `${"x ".repeat(524_288 - 6)}${written}` }),
+  ]) {
+    const issues = await checkAgainstSource(parse(ledger([feature("a", { description: copied, evidence: [] })])), source);
+    assert.equal(issues.length, 1);
+  }
+  assert.ok(performance.now() - start < 30_000);
 });
 
 test("says when the build was not verified", async (t) => {

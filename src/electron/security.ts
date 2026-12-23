@@ -153,40 +153,43 @@ function apply(program: JsProgram, writes: Writes, reading: Reading, later: read
 }
 
 type Keys = ReadonlySet<string> | "*";
-/** No real options object has more; without a limit, spreads of large objects would multiply them. */
-const MAX_KEYS = 200;
+/** Only these can replace a finding, so no others are kept: spreads of large objects would multiply them. */
+const matters = (key: string): boolean => key === "webPreferences" || WEAKENING.has(key);
 
 function union(parts: readonly Keys[]): Keys {
   const all = new Set<string>();
   for (const part of new Set(parts)) {
     if (part === "*") return "*";
     for (const key of part) all.add(key);
-    if (all.size > MAX_KEYS) return "*";
   }
   return all;
 }
 
-/** The keys a spread value may set, "*" when that cannot be told. `known` keeps the answer for each constant. */
-function mayBeSet(scope: Scope, node: Node, known: Map<Binding, Keys>, depth = 0): Keys {
+/**
+ * The keys that matter which a spread value may set, "*" when that cannot be told. `known` keeps the answer for each
+ * constant, and starts with "*" for those that something else may write to.
+ */
+function mayBeSet(writes: Writes, scope: Scope, node: Node, known: Map<Binding, Keys>, depth = 0): Keys {
   const written = unwrap(node);
   if (depth > MAX_DEPTH) return "*";
   if (written.type === "ObjectExpression") {
     return union(written.properties.map((item) => {
-      if (item.type === "SpreadElement") return mayBeSet(scope, item.argument, known, depth + 1);
+      if (item.type === "SpreadElement") return mayBeSet(writes, scope, item.argument, known, depth + 1);
       const key = keyOf(item);
-      return key === null ? "*" : new Set([key]);
+      return key === null ? "*" : new Set(matters(key) ? [key] : []);
     }));
   }
-  if (written.type === "ConditionalExpression") return union([mayBeSet(scope, written.consequent, known, depth + 1), mayBeSet(scope, written.alternate, known, depth + 1)]);
-  if (written.type === "LogicalExpression" && written.operator === "&&") return mayBeSet(scope, written.right, known, depth + 1);
+  if (written.type === "ConditionalExpression") return union([mayBeSet(writes, scope, written.consequent, known, depth + 1), mayBeSet(writes, scope, written.alternate, known, depth + 1)]);
+  if (written.type === "LogicalExpression" && written.operator === "&&") return mayBeSet(writes, scope, written.right, known, depth + 1);
   if (written.type === "Literal" || (written.type === "Identifier" && written.name === "undefined")) return new Set();
   if (written.type === "Identifier") {
     const binding = scope.lookup(written.name);
-    if (binding?.kind === "const" && binding.value && binding.path.length === 0) {
+    // What is written to the object later, or by a function it is passed to, may add keys.
+    if (binding?.kind === "const" && binding.value && binding.path.length === 0 && !binding.mutated && !writes.passed.has(binding)) {
       let keys = known.get(binding);
       if (keys === undefined) {
         known.set(binding, "*");
-        known.set(binding, (keys = mayBeSet(binding.valueScope, binding.value, known, depth + 1)));
+        known.set(binding, (keys = mayBeSet(writes, binding.valueScope, binding.value, known, depth + 1)));
       }
       return keys;
     }
@@ -204,8 +207,9 @@ function keyOf(property: Node): string | null {
  * The values written in a window's constructor call, or in a constant used only on the way to one: the ones
  * nothing can change. A value that a later property or spread may replace is not among them.
  */
-function writtenInPlace(program: JsProgram): Set<Node> {
+function writtenInPlace(program: JsProgram, writes: Writes): Set<Node> {
   const uses = new Map<Binding, number>();
+  const known = new Map<Binding, Keys>();
   const windows: Located[] = [];
   for (const module of program.modules.values()) {
     walk(module.ast, module.scopes, (node, scope, ancestors) => {
@@ -219,11 +223,14 @@ function writtenInPlace(program: JsProgram): Set<Node> {
       if (parent?.type === "MemberExpression" && parent.property === node && !parent.computed) return;
       if (parent?.type === "Property" && parent.key === node && !parent.computed) return;
       const binding = program.resolve(module, scope, node.name)?.binding;
-      if (binding) uses.set(binding, (uses.get(binding) ?? 0) + 1);
+      if (!binding) return;
+      uses.set(binding, (uses.get(binding) ?? 0) + 1);
+      // Anything but a spread or a member hands the object on, and it can be written to from there.
+      const holder = ancestors.findLast((ancestor) => ancestor.type !== "ConditionalExpression" && ancestor.type !== "LogicalExpression");
+      if (holder?.type !== "SpreadElement" && !(parent?.type === "MemberExpression" && parent.object === node)) known.set(binding, "*");
     });
   }
   const found = new Set<Node>();
-  const known = new Map<Binding, Keys>();
   /** For each constant, the uses seen on the way to a window so far, and the keys replaced after any of them. */
   const reached = new Map<Binding, { from: Set<Node>; replaced: Set<string> }>();
   const mark = (scope: Scope, node: Node, replaced: ReadonlySet<string>, depth: number): void => {
@@ -237,12 +244,12 @@ function writtenInPlace(program: JsProgram): Set<Node> {
       for (const item of [...written.properties].reverse()) {
         if (item.type === "SpreadElement") {
           next(item.argument, later);
-          const set = mayBeSet(scope, item.argument, known);
+          const set = mayBeSet(writes, scope, item.argument, known);
           for (const key of set === "*" ? ["*"] : set) later.add(key);
         } else {
           const key = keyOf(item);
           if (!later.has("*") && !(key !== null && later.has(key))) next(item.value as Node, new Set());
-          later.add(key ?? "*");
+          if (key === null || matters(key)) later.add(key ?? "*");
         }
       }
     } else if (written.type === "ConditionalExpression") {
@@ -257,7 +264,7 @@ function writtenInPlace(program: JsProgram): Set<Node> {
       if (!seen) reached.set(binding, (seen = { from: new Set(), replaced: new Set() }));
       if (seen.from.has(written)) return;
       seen.from.add(written);
-      for (const key of replaced.size > MAX_KEYS ? ["*"] : replaced) seen.replaced.add(key);
+      for (const key of replaced) seen.replaced.add(key);
       if (seen.from.size === uses.get(binding)) mark(binding.valueScope, binding.value, seen.replaced, depth + 1);
     }
   };
@@ -268,7 +275,17 @@ function writtenInPlace(program: JsProgram): Set<Node> {
 export function securityFindings(program: JsProgram, writes: Writes): { findings: Finding[]; undecided: string[] } {
   const findings = new Map<string, Finding>();
   const undecided = new Set<string>();
-  const inPlace = writtenInPlace(program);
+  /** Whether an object may bring preferences of its own when spread. Kept, because one object may be spread many times. */
+  const replacing = new Map<Node, boolean>();
+  const mayReplace = (node: Node): boolean => {
+    let answer = replacing.get(node);
+    if (answer === undefined) {
+      answer = node.type !== "ObjectExpression" || node.properties.some((item) => item.type === "SpreadElement" || keyOf(item) === null || keyOf(item) === "webPreferences");
+      replacing.set(node, answer);
+    }
+    return answer;
+  };
+  const inPlace = writtenInPlace(program, writes);
   const report = (reading: Reading, file: string): void => {
     if (reading.undecided) undecided.add(file);
     for (const [preference, candidates] of reading.state) {
@@ -298,7 +315,7 @@ export function securityFindings(program: JsProgram, writes: Writes): { findings
   for (const module of program.modules.values()) {
     walk(module.ast, module.scopes, (node, scope, ancestors) => {
       if (node.type !== "ObjectExpression") return;
-      const position = node.properties.findLastIndex((item) => item.type === "Property" && !item.computed && (item.key.type === "Identifier" ? item.key.name : item.key.type === "Literal" ? item.key.value : null) === "webPreferences");
+      const position = node.properties.findLastIndex((item) => keyOf(item) === "webPreferences");
       const property = node.properties[position];
       if (property?.type !== "Property") return;
       const reading = newReading();
@@ -310,7 +327,7 @@ export function securityFindings(program: JsProgram, writes: Writes): { findings
       for (const item of node.properties.slice(position + 1)) {
         if (item.type !== "SpreadElement") continue;
         const spread = follow(program, { module, scope, node: item.argument });
-        if (spread.node.type !== "ObjectExpression" || spread.node.properties.some((other) => other.type === "SpreadElement" || (other.key.type === "Identifier" && other.key.name === "webPreferences"))) {
+        if (mayReplace(spread.node)) {
           reading.undecided = true;
           doubtAll(reading, "a later spread may replace the preferences");
         }

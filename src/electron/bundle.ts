@@ -116,7 +116,7 @@ const USE_NAME = /^(?:ipcMain|ipcRenderer|BrowserWindow|contextBridge|globalShor
  * Files of a split bundle are loaded by the bundler's runtime, so no import names them. Node chunks set
  * `exports.modules`; `webpackChunk` files are page code, read only when they use the names above.
  */
-const NODE_CHUNK = /\bexports\.(?:modules|ids)\s{0,8}=|\bexports\s{0,8}=\s{0,8}\{\s{0,8}(?:ids?|modules)\s{0,8}:/;
+const NODE_CHUNK = /\bexports(?:\.|\[["'])(?:modules|ids)(?:["']\])?\s{0,8}=|\bexports\s{0,8}=\s{0,8}\{\s{0,200}["']?(?:ids?|modules)["']?\s{0,8}:/;
 /** Chunks written as ES modules, for a page or for Node: which one the file does not say. */
 const MODULE_CHUNK = /\bexport\s{1,8}const\s{1,8}__webpack_(?:modules|ids?)__\b/;
 const PAGE_CHUNK = /webpackChunk/;
