@@ -3,12 +3,12 @@ import path from "node:path";
 import { z } from "zod";
 import { type OperationContext, defineOperation } from "../core/operation.ts";
 import { resolveWritable } from "../core/policy.ts";
-import { REDACTED, redact, redactDeep } from "../core/redact.ts";
+import { REDACTED, redact } from "../core/redact.ts";
 import { readTarget, withSource } from "../core/source.ts";
 import { RevError } from "../core/types.ts";
 import { type Issue, checkAgainstSource, checkArtifacts, checkLedger, structureProblem } from "./check.ts";
 import { diffValues } from "./diff.ts";
-import { type ParityReport, compareLedgers } from "./parity.ts";
+import { compareLedgers } from "./parity.ts";
 import { renderLedger, renderParity } from "./render.ts";
 import { type Ledger, ledgerSchema } from "./schema.ts";
 
@@ -45,14 +45,24 @@ async function readLedger(context: OperationContext, file: string): Promise<Ledg
   return parsed.data;
 }
 
-/** A copy without secrets. Some values only look like one next to their name. */
+/** A copy without secrets. Rendering turns long gaps into one space, so what looks like a key only then is found too. */
+function clean<T>(value: T): T {
+  return JSON.parse(JSON.stringify(value), (_, item: unknown) => {
+    if (typeof item !== "string") return item;
+    const line = item.replace(/\s+/g, " ");
+    const hidden = redact(line);
+    return hidden === line ? redact(item) : hidden;
+  }) as T;
+}
+
+/** Some values only look like a secret next to their name. */
 function redactLedger(ledger: Ledger): Ledger {
-  const clean = redactDeep(ledger) as Ledger;
-  for (const measure of clean.features.flatMap((feature) => feature.measures)) {
-    const line = `${measure.name}: ${measure.value}`;
+  const result = clean(ledger);
+  for (const measure of result.features.flatMap((feature) => feature.measures)) {
+    const line = `${measure.name}: ${measure.value}`.replace(/\s+/g, " ");
     if (redact(line) !== line) measure.value = REDACTED;
   }
-  return clean;
+  return result;
 }
 
 /** Callers redact their data before rendering. Doing it here could swallow a mark that keeps text from being markup. */
@@ -121,7 +131,7 @@ export const ledgerParity = defineOperation({
     const limitations = ["Coverage is what the target ledger claims with evidence; the evidence itself was not executed or judged."];
     const report = compareLedgers(await readLedger(context, input.reference), await readLedger(context, input.target), limitations);
     // Redacted before rendering, because Markdown escaping hides a key from the patterns.
-    const output = input.markdown === undefined ? undefined : await save(context, input.markdown, renderParity(redactDeep(report) as ParityReport));
+    const output = input.markdown === undefined ? undefined : await save(context, input.markdown, renderParity(clean(report)));
     return {
       data: { ...report, ...(output === undefined ? {} : { markdown: output }) },
       limitations,
@@ -143,22 +153,26 @@ export const ledgerDiff = defineOperation({
     const before = await readLedger(context, input.before);
     const after = await readLedger(context, input.after);
     const left = new Map(before.features.map((feature) => [feature.id, feature]));
+    const shown = { before: redactLedger(before).features, after: redactLedger(after).features };
+    const oldAt = new Map(before.features.map((feature, index) => [feature.id, index]));
+    let hidden = 0;
     const right = new Map(after.features.map((feature) => [feature.id, feature]));
     const name = ({ id, title }: { id: string; title: string }): { id: string; title: string } => ({ id, title });
     const ignore = new Set(input.evidence ? [] : ["evidence"]);
-    return {
-      data: {
-        before: before.subject.version,
-        after: after.subject.version,
-        added: after.features.filter((feature) => !left.has(feature.id)).map(name),
-        removed: before.features.filter((feature) => !right.has(feature.id)).map(name),
-        changed: after.features.flatMap((feature) => {
-          const old = left.get(feature.id);
-          const changes = old ? diffValues(old, feature, ignore) : [];
-          return changes.length > 0 ? [{ ...name(feature), changes }] : [];
-        }),
-      },
-      limitations: [],
+    const data = {
+      before: before.subject.version,
+      after: after.subject.version,
+      added: after.features.filter((feature) => !left.has(feature.id)).map(name),
+      removed: before.features.filter((feature) => !right.has(feature.id)).map(name),
+      changed: after.features.flatMap((feature, index) => {
+        const old = left.get(feature.id);
+        if (!old) return [];
+        const changes = diffValues(shown.before[oldAt.get(feature.id) as number], shown.after[index], ignore);
+        if (changes.length < diffValues(old, feature, ignore).length) hidden += 1;
+        return changes.length > 0 ? [{ ...name(feature), changes }] : [];
+      }),
     };
+    const limitations = hidden === 0 ? [] : [`${hidden} features also changed in values that look like secrets; those changes are not shown.`];
+    return { data, limitations };
   },
 });

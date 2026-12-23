@@ -118,12 +118,13 @@ const WORD = new RegExp(`${SOLO}|(?:(?!${SOLO})[\\p{L}\\p{M}\\p{N}'])+`, "gu");
 
 /** Quotation marks around a word are not part of it; the apostrophe inside "don't" is. */
 function* words(text: string): Generator<string> {
-  for (const [match] of text.normalize("NFC").replace(/[\u2018\u2019\u02bc]/g, "'").toLowerCase().matchAll(WORD)) {
+  for (const [match] of text.replace(/[\u2018\u2019\u02bc]/g, "'").toLowerCase().matchAll(WORD)) {
     let start = 0;
     let end = match.length;
     while (start < end && match[start] === "'") start += 1;
     while (end > start && match[end - 1] === "'") end -= 1;
-    if (start < end) yield match.slice(start, end);
+    // Composing takes quadratic time on a long run of accents, which no real word has.
+    if (start < end) yield end - start > 100 ? match.slice(start, end) : match.slice(start, end).normalize("NFC");
   }
 }
 
@@ -152,9 +153,24 @@ function decode(file: string, text: string, unknown: Set<string>): string {
     const accent = ACCENTS.get(name.slice(1));
     if (accent !== undefined) return `${name[0]}${accent}`;
     const known = NAMED.get(name);
-    if (known === undefined && /\.html$/i.test(file)) unknown.add(whole);
+    if (known === undefined && /\.(?:html|json)$/i.test(file)) unknown.add(whole);
     return known ?? whole;
   });
+}
+
+const PIECE = 1024 * 1024;
+
+/**
+ * The words of a file, decoded a piece at a time: replacing keeps every match in memory. A piece ends after a
+ * character that is in no word or character reference and that completes an escape.
+ */
+function* decodedWords(file: string, text: string, unknown: Set<string>): Generator<string> {
+  for (let start = 0; start < text.length; ) {
+    let end = Math.min(start + PIECE, text.length);
+    if (end < text.length) end += Math.max(text.slice(end, end + PIECE).search(/[\s,;()"]/) + 1, 0);
+    yield* words(decode(file, text.slice(start, end), unknown));
+    start = end;
+  }
 }
 
 interface Pointer {
@@ -243,9 +259,8 @@ export async function checkAgainstSource(ledger: Ledger, source: AppSource, run 
     }
     if (wanted) for (const issue of checkPositions(file, bytes, wanted)) issues.push(issue);
     if (!search) continue;
-    const text = decode(file, bytes.toString("utf8"), unknown);
     const window: string[] = [];
-    for (const word of words(text)) {
+    for (const word of decodedWords(file, bytes.toString("utf8"), unknown)) {
       window.push(word);
       if (window.length > run) window.shift();
       if (window.length < run) continue;
@@ -257,7 +272,7 @@ export async function checkAgainstSource(ledger: Ledger, source: AppSource, run 
       passages.delete(key);
     }
   }
-  if (searching) limitations.push("A copied passage is not found when tags stand between its words, or when the code puts it together from several strings.");
+  if (searching) limitations.push("A copied passage is not found when tags stand between its words, when the code puts it together from several strings, or when it is escaped twice, in octal or in a style sheet.");
   if (unknown.size > 0) limitations.push(`Character references that are not decoded may hide a copied passage: ${some([...unknown])}.`);
   if (skipped.length > 0) limitations.push(`Copied passages were not searched for in ${skipped.length} files of types that are not read: ${some(skipped)}.`);
   if (unread.length > 0) limitations.push(`${unread.length} files could not be read, so nothing in them was checked: ${some(unread)}.`);
