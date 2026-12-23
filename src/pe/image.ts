@@ -200,7 +200,8 @@ interface Layout {
   headerSize: number;
   plus: boolean;
   imageBase: bigint;
-  sectionAlignment: number;
+  /** Set for images aligned below a page, which Windows maps as they lie in the file: the size of that mapping. */
+  flatSize: number | null;
 }
 
 const PAGE = 4096;
@@ -209,16 +210,18 @@ const SECTOR = 512;
 /**
  * Where an address falls once loaded, following the Windows loader: a section spans its virtual size rounded up to a
  * page, only that much of its raw data is mapped, the raw offset is rounded down to a sector and the rest is zeros.
- * Images aligned below a page are mapped as they are.
+ * Images aligned below a page are one flat mapping of the file, where the section table moves nothing.
  */
-function locate({ sections, headerSize, sectionAlignment }: Layout, rva: number): { offset: number; onDisk: number; mapped: number } | null {
-  const low = sectionAlignment > 0 && sectionAlignment < PAGE;
-  const unit = low ? sectionAlignment : PAGE;
+function locate({ reader, sections, headerSize, flatSize }: Layout, rva: number): { offset: number; onDisk: number; mapped: number } | null {
+  if (flatSize !== null) {
+    if (rva < 0 || rva >= flatSize) return null;
+    return { offset: rva, onDisk: Math.max(0, Math.min(flatSize, reader.bytes.length) - rva), mapped: flatSize - rva };
+  }
   for (const section of sections) {
     const delta = rva - section.virtualAddress;
-    const span = Math.ceil((section.virtualSize || section.rawSize) / unit) * unit;
+    const span = Math.ceil((section.virtualSize || section.rawSize) / PAGE) * PAGE;
     if (delta < 0 || delta >= span) continue;
-    const start = low ? section.rawOffset : section.rawOffset - (section.rawOffset % SECTOR);
+    const start = section.rawOffset - (section.rawOffset % SECTOR);
     return { offset: start + delta, onDisk: Math.max(0, Math.min(section.rawSize, span) - delta), mapped: span - delta };
   }
   return rva >= 0 && rva < headerSize ? { offset: rva, onDisk: headerSize - rva, mapped: headerSize - rva } : null;
@@ -577,7 +580,16 @@ export function parsePe(bytes: Buffer, options: { entropy?: boolean } = {}): PeI
     });
   }
 
-  const layout: Layout = { reader, sections, headerSize: Math.min(headerSize, bytes.length), plus, imageBase, sectionAlignment: reader.u32(optional + 32) };
+  const sectionAlignment = reader.u32(optional + 32);
+  const flatSize = sectionAlignment > 0 && sectionAlignment < PAGE ? reader.u32(optional + 56) : null;
+  if (flatSize !== null) {
+    for (const section of sections) {
+      if (section.rawOffset !== section.virtualAddress) {
+        problems.push(`Windows refuses this image: it is aligned below a page, but section ${section.name} has a file offset that differs from its address.`);
+      }
+    }
+  }
+  const layout: Layout = { reader, sections, headerSize: Math.min(headerSize, bytes.length), plus, imageBase, flatSize };
   /** A damaged table costs that table, not the report. */
   const attempt = (what: string, index: number, read: (entry: Directory) => void): void => {
     const entry = directory(index);

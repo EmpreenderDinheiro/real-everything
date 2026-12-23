@@ -97,12 +97,68 @@ test("raw data beyond a section's virtual size does not shadow the next section"
   assert.deepEqual(parsePe(built.bytes).imports, oneImport);
 });
 
-test("a raw offset is rounded down to a sector, except in images aligned below a page", () => {
+test("a raw offset is rounded down to a sector", () => {
   const built = buildPe(one);
   built.bytes.writeUInt32LE(0x601, built.sectionHeader(1) + 20);
   assert.deepEqual(parsePe(built.bytes).imports, oneImport);
-  built.bytes.writeUInt32LE(0x200, 0x98 + 32);
-  assert.notDeepEqual(parsePe(built.bytes).imports, oneImport);
+});
+
+/** Lays a built image out as it is loaded, with the data section at its own address, and aligns it below a page. */
+function flatten(options: PeOptions): Buffer {
+  const built = buildPe(options);
+  const data = built.bytes.subarray(0x600);
+  const bytes = Buffer.alloc(0x2000 + data.length);
+  built.bytes.copy(bytes, 0, 0, 0x600);
+  data.copy(bytes, 0x2000);
+  bytes.writeUInt32LE(0x200, 0x98 + 32);
+  for (const [index, address] of [0x1000, 0x2000].entries()) {
+    const header = built.sectionHeader(index);
+    // Both sizes are far smaller than what the tables occupy, which a flat mapping does not care about.
+    bytes.writeUInt32LE(0x10, header + 8);
+    bytes.writeUInt32LE(0x10, header + 16);
+    bytes.writeUInt32LE(address, header + 20);
+  }
+  return bytes;
+}
+
+test("an image aligned below a page is mapped flat, whatever its section sizes say", () => {
+  const image = parsePe(flatten({ imports: [{ dll: "real.dll", functions: ["One"] }] }));
+  assert.deepEqual(image.imports, [{ dll: "real.dll", delayed: false, functions: ["One"] }]);
+  assert.deepEqual(image.problems, []);
+});
+
+test("an image aligned below a page whose sections move is reported", () => {
+  const bytes = flatten(one);
+  bytes.writeUInt32LE(0x600, buildPe().sectionHeader(1) + 20);
+  const { problems } = parsePe(bytes);
+  assert.equal(problems.length, 1);
+  assert.match(problems[0] as string, /Windows refuses this image.*\.rdata/);
+});
+
+test("a flat image maps nothing past its declared size", () => {
+  const bytes = flatten(one);
+  bytes.writeUInt32LE(0x1000, 0x98 + 56);
+  assert.match(parsePe(bytes).problems[0] as string, /outside every section/);
+});
+
+test("debug data is found by its file offset, mapped or not", () => {
+  const built = buildPe({ pdb: "demo.pdb", cet: true });
+  const entries = built.offset(built.tables[6] as number);
+  // The address fields lead nowhere, as for data that is never loaded.
+  for (const index of [0, 1]) built.bytes.writeUInt32LE(0x0900_0000, entries + index * 28 + 20);
+  const image = parsePe(built.bytes);
+  assert.equal(image.pdb, "demo.pdb");
+  assert.equal(image.mitigations.cetShadowStack, true);
+  assert.deepEqual(image.problems, []);
+});
+
+test("reads no more of a debug record than a name needs", () => {
+  // The padding keeps the capped read inside the file.
+  const built = buildPe({ pdb: "demo.pdb", certificate: 8192 });
+  built.bytes.writeUInt32LE(0xffff_ffff, built.offset(built.tables[6] as number) + 16);
+  const image = parsePe(built.bytes);
+  assert.equal(image.pdb, "demo.pdb");
+  assert.deepEqual(image.problems, []);
 });
 
 test("an import table may end in zero-filled memory", () => {

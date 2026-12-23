@@ -201,6 +201,8 @@ export function buildPe(options: PeOptions = {}): BuiltPe {
   headers.writeUInt16LE(plus ? 0x20b : 0x10b, optional);
   if (plus) headers.writeBigUInt64LE(BigInt(IMAGE_BASE), optional + 24);
   else headers.writeUInt32LE(IMAGE_BASE, optional + 28);
+  // SizeOfImage.
+  headers.writeUInt32LE(Math.ceil((DATA_RVA + dataRawSize) / 0x1000) * 0x1000, optional + 56);
   headers.writeUInt32LE(TEXT_RAW, optional + 60);
   headers.writeUInt16LE(options.subsystem ?? 2, optional + 68);
   headers.writeUInt16LE(options.dllCharacteristics ?? 0, optional + 70);
