@@ -1,4 +1,4 @@
-import { realpath } from "node:fs/promises";
+import { lstat, realpath } from "node:fs/promises";
 import path from "node:path";
 import { RevError } from "./types.ts";
 
@@ -43,6 +43,8 @@ export async function resolveWritable(policy: Policy, input: string): Promise<st
     try {
       real = await realpath(existing);
     } catch {
+      // A link whose target is missing also fails to resolve, and writing through it would create that target.
+      if (await lstat(existing).then(() => true, () => false)) throw new RevError("outside_roots", `Not writable through a broken link: ${input}`);
       const parent = path.dirname(existing);
       if (parent === existing) throw new RevError("not_found", `No existing ancestor for ${input}`);
       missing.unshift(path.basename(existing));

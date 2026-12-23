@@ -71,3 +71,23 @@ test("a source reads archives, installs and directories alike", async (t) => {
     await source.close();
   }
 });
+
+test("a broken link is not a place to write", async (t) => {
+  const root = await tempDir(t);
+  await mkdir(path.join(root, "w"));
+  await symlink(path.join(root, "outside"), path.join(root, "w", "d"), "junction");
+  const policy = { readRoots: [], writeRoots: [path.join(root, "w")] };
+  await assert.rejects(resolveWritable(policy, path.join(root, "w", "d")), { code: "outside_roots" });
+  await assert.rejects(resolveWritable(policy, path.join(root, "w", "d", "x.json")), { code: "outside_roots" });
+});
+
+test("redaction covers common spellings and stays linear", () => {
+  const value = "abcd1234efgh5678";
+  for (const text of [`access_token=${value}`, `GITHUB_TOKEN=${value}`, `accessToken: "${value}"`, `DB_PASSWORD=${value}`, `OPENAI_API_KEY=${value}`, `aws_secret_access_key=${value}`, `Authorization: Bearer ${value}`, `redis://:${value}@host`, `-----BEGIN PGP PRIVATE KEY BLOCK-----\n${value}`]) {
+    assert.ok(!redact(text).includes(value), text);
+  }
+  assert.equal(redact(redact(`token=${value}`)), "token=[redacted]");
+  const started = Date.now();
+  for (const unit of ["eyJ-", "a.", "://", "ya29.", "token ", "sk-", "-----BEGIN ", "xoxb-"]) redact(unit.repeat(Math.ceil(400_000 / unit.length)));
+  assert.ok(Date.now() - started < 3000, `took ${Date.now() - started} ms`);
+});

@@ -86,3 +86,51 @@ test("survives deeply nested expressions", () => {
   });
   assert.ok(count > 6000);
 });
+
+/** Text of the first argument of every f(...) call, "null" when unknown. */
+function argumentsOf(code: string): (string | null)[] {
+  const loaded = program({ "main.js": code });
+  const module = loaded.modules.get("main.js");
+  assert.ok(module);
+  const seen: (string | null)[] = [];
+  walk(module.ast, module.scopes, (node, scope) => {
+    if (node.type !== "CallExpression" || node.callee.type !== "Identifier" || node.callee.name !== "f") return;
+    const parts = loaded.text(module, scope, node.arguments[0] as never);
+    seen.push(parts && showText(parts));
+  });
+  return seen;
+}
+
+test("a value that may have changed is unknown", () => {
+  assert.deepEqual(argumentsOf("var x='a'; for (var x of l) f(x)"), [null]);
+  assert.deepEqual(argumentsOf("let {c='d'}=o; f(c); if (q) c='b'"), [null]);
+  assert.deepEqual(argumentsOf("function g(p) { if (q) p = 'x'; f(p) } try {} catch (e) { e = 'y'; f(e) }"), [null, null]);
+  assert.deepEqual(argumentsOf("for (const k in o) f(k)"), [null]);
+  assert.deepEqual(argumentsOf("const K={open:'a'}; K.open='b'; f(K.open)"), [null]);
+  assert.deepEqual(argumentsOf("const K={open:'a',...o}; f(K.open)"), [null]);
+  assert.deepEqual(argumentsOf("const K={...o,open:'a'}; f(K.open)"), ["a"]);
+  assert.deepEqual(argumentsOf("const K={open:'a',['open']:'b'}; f(K.open)"), ["b"]);
+  assert.deepEqual(argumentsOf("const K={open:'a',[z]:'b'}; f(K.open)"), [null]);
+  assert.deepEqual(callees({ "main.js": "let [e]=load(); e.app.on(); if (q) e=require('electron')" }).slice(1), [null]);
+  assert.deepEqual(callees({ "main.js": "var a; var {app:a}=require('electron'); a.quit()" }), ["app.quit"]);
+});
+
+test("numbers are added, not joined", () => {
+  assert.deepEqual(argumentsOf("f(1+2); f(x+1); f(1+'a'); f(x+'a')"), [null, null, "1a", "${…}a"]);
+});
+
+test("only interop helpers pass a module through", () => {
+  assert.deepEqual(callees({ "main.js": "const t = tray(require('electron')); t.on()" }).at(-1), null);
+  assert.deepEqual(callees({ "main.js": "var t = (m, n) => m && m.__esModule ? m : wrap(m); var e = t(require('electron'), 1); e.app.on()" }).at(-1), "app.on");
+});
+
+test("cycles and multiplying chains end quickly", () => {
+  const loaded = program({ "main.js": "const p=q, q=p; p()" });
+  const module = loaded.modules.get("main.js");
+  assert.ok(module);
+  assert.equal(loaded.functionOf(module, module.scopes.root, { type: "Identifier", name: "p", start: 0, end: 0 } as never), null);
+  const levels = Array.from({ length: 15 }, (_, index) => `const v${index + 1}=\`${`\${v${index}}`.repeat(10)}\`;`).join("");
+  const started = Date.now();
+  argumentsOf(`const v0='ab';${levels}f(v15)`);
+  assert.ok(Date.now() - started < 1000);
+});

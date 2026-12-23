@@ -89,3 +89,39 @@ test("globs", () => {
   assert.ok(!globToRegExp("*.js").test("a/b.js"));
   assert.ok(!globToRegExp("a.js").test("abjs"));
 });
+
+test("does not trust an unpacked directory that is itself a link", async (t) => {
+  const root = await tempDir(t);
+  await writeTree(root, { "app.asar": asarContainer({ files: { "s.txt": { size: 6, unpacked: true } } }), "secret/s.txt": "secret" });
+  await symlink(path.join(root, "secret"), path.join(root, "app.asar.unpacked"), "junction");
+  const { data, limitations } = (await asarExtract.run({ target: path.join(root, "app.asar"), output: path.join(root, "out") }, context)) as { data: any; limitations: string[] };
+  assert.equal(data.files, 0);
+  assert.match(limitations[0] as string, /is a link/);
+});
+
+test("an unpacked file must have the size that was checked", async (t) => {
+  const root = await tempDir(t);
+  await writeTree(root, { "app.asar": asarContainer({ files: { "big.bin": { size: 1, unpacked: true } } }), "app.asar.unpacked/big.bin": "x".repeat(5000) });
+  const { data, limitations } = (await asarExtract.run({ target: path.join(root, "app.asar"), output: path.join(root, "out"), max_bytes: 10 }, context)) as { data: any; limitations: string[] };
+  assert.equal(data.files, 0);
+  assert.match(limitations[0] as string, /5000 bytes on disk/);
+});
+
+test("one entry that cannot be written does not stop the others", async (t) => {
+  const root = await tempDir(t);
+  const entry = { size: 1, offset: "0" };
+  await writeTree(root, { "app.asar": asarContainer({ files: { a: entry, A: { files: { b: entry } }, z: entry } }, Buffer.from("!")) });
+  const { data } = (await asarExtract.run({ target: path.join(root, "app.asar"), output: path.join(root, "out") }, context)) as { data: any };
+  assert.ok(data.files >= 2);
+  assert.equal(await readFile(path.join(root, "out", "z"), "utf8"), "!");
+});
+
+test("long names cannot multiply memory", async (t) => {
+  const root = await tempDir(t);
+  const children = Object.fromEntries(Array.from({ length: 3000 }, (_, index) => [`f${index}`, { size: 0, offset: "0" }]));
+  await writeTree(root, { "app.asar": asarContainer({ files: { ["d".repeat(300_000)]: { files: children }, ok: { size: 0, offset: "0" } } }) });
+  const archive = await openAsar(path.join(root, "app.asar"));
+  t.after(() => archive.close());
+  assert.deepEqual(archive.entries.map((entry) => entry.path), ["ok"]);
+  assert.ok((archive.problems[0] as string).length < 300);
+});
