@@ -92,10 +92,14 @@ function written(program: JsProgram, at: Located, hops: number, budget: Budget):
   return { parts: program.text(found.module, found.scope, node) ?? [null], isString: node.type === "Literal" && typeof node.value === "string" };
 }
 
-/** Text for output, with a marker for each unknown part. */
+/** The whole text with a marker for each unknown part. Names are compared on this, never on what is shown. */
+export function marked(parts: StaticText): string {
+  return showText(parts.filter((part, index) => part !== null || parts[index - 1] !== null));
+}
+
+/** Text for output: redacted and shortened. */
 export function shown(parts: StaticText, max = 120): string {
-  const merged = showText(parts.filter((part, index) => part !== null || parts[index - 1] !== null));
-  return excerpt(merged, max);
+  return excerpt(marked(parts), max);
 }
 
 export function constantOf(program: JsProgram, at: Located): string | null {
@@ -183,25 +187,44 @@ function isPlatform(program: JsProgram, at: Located): boolean {
   return program.packageMember(module, scope, node.object)?.source === "process";
 }
 
-/** "darwin", or "not darwin", when a test compares process.platform with a literal; null for any other test. */
-export function platformOf(program: JsProgram, at: Located, hops = 0, budget: Budget = budgetOf()): { platform: string; negated: boolean } | null {
+interface Platform {
+  platform: string;
+  negated: boolean;
+  /** The platform is required, but so is something else. */
+  partial: boolean;
+}
+
+/** The platform test in a condition that compares process.platform with a literal; null for any other. */
+export function platformOf(program: JsProgram, at: Located, hops = 0, budget: Budget = budgetOf()): Platform | null {
   if (spent(budget, hops)) return null;
   const found = follow(program, at, 0, budget);
   const { node } = found;
   const recurse = (child: Node) => platformOf(program, { ...found, node: child }, hops + 1, budget);
   if (node.type === "UnaryExpression" && node.operator === "!") {
     const inner = recurse(node.argument);
-    return inner && { platform: inner.platform, negated: !inner.negated };
+    // The negation of `mac && beta` also holds on a Mac.
+    return inner && !inner.partial ? { ...inner, negated: !inner.negated } : null;
   }
   // In `a && b` the platform part is still required for the whole to hold.
-  if (node.type === "LogicalExpression" && node.operator === "&&") return recurse(node.left) ?? recurse(node.right);
+  if (node.type === "LogicalExpression" && node.operator === "&&") {
+    const part = recurse(node.left) ?? recurse(node.right);
+    return part && { ...part, partial: true };
+  }
   if (node.type !== "BinaryExpression" || !/^[!=]==?$/.test(node.operator) || node.left.type === "PrivateIdentifier") return null;
   for (const [side, other] of [[node.left, node.right], [node.right, node.left]] as const) {
     if (other.type === "Literal" && typeof other.value === "string" && /^(darwin|win32|linux)$/.test(other.value) && isPlatform(program, { ...found, node: side })) {
-      return { platform: other.value, negated: node.operator.startsWith("!") };
+      return { platform: other.value, negated: node.operator.startsWith("!"), partial: false };
     }
   }
   return null;
+}
+
+/** A condition as words: "darwin", "not win32", or "(computed)" when the platform does not decide it. */
+export function conditionOf(program: JsProgram, at: Located, negate = false): string {
+  const found = platformOf(program, at);
+  if (!found || (negate && found.partial)) return COMPUTED;
+  const words = found.negated !== negate ? `not ${found.platform}` : found.platform;
+  return found.partial ? `${words} and another condition` : words;
 }
 
 /** A property of an object literal as written, looking through spreads that can be seen. */

@@ -24,6 +24,12 @@ const SECRET_ASSIGNMENT = new RegExp(`(${SECRET_NAME}["']?\\s{0,8}[:=]\\s{0,8}["
 
 export const REDACTED = "[redacted]";
 
+/** `token:refresh-all` names something; a secret written that way has digits mixed into its letters. */
+function looksRandom(value: string): boolean {
+  if ((value.match(/\d/g)?.length ?? 0) >= 4 && /[A-Za-z]/.test(value)) return true;
+  return value.split(/[-_.:/]/).some((part) => part.length >= 8 && /[A-Za-z]/.test(part) && /\d\D*\d/.test(part));
+}
+
 /** Random keys of this length practically always hold several digits or a long part with one; names made of words do not. */
 function isPrefixedKey(text: string): boolean {
   return (text.match(/\d/g)?.length ?? 0) >= 5 || text.split(/[-_]/).some((part) => part.length >= 12 && /\d/.test(part) && /[A-Za-z]/.test(part));
@@ -50,7 +56,10 @@ export function redact(text: string): string {
   let result = text.includes("eyJ") ? text.replace(/[\w.-]+/g, (run) => (run.includes("eyJ") ? redactJwt(run) : run)) : text;
   for (const pattern of SECRET_PATTERNS) result = result.replace(pattern, REDACTED);
   result = result.replace(PREFIXED_KEY, (key) => (isPrefixedKey(key) ? REDACTED : key));
-  return result.replace(URL_CREDENTIALS, `://${REDACTED}@`).replace(SECRET_ASSIGNMENT, `$1${REDACTED}`);
+  return result.replace(URL_CREDENTIALS, `://${REDACTED}@`).replace(SECRET_ASSIGNMENT, (match: string, name: string) => {
+    // A colon with no space or quote is also how names are built, so there the value must look like a secret.
+    return /[A-Za-z_-]:$/.test(name) && !looksRandom(match.slice(name.length)) ? match : `${name}${REDACTED}`;
+  });
 }
 
 /** Bare keys have no recognisable prefix; long unbroken high-entropy runs are treated as secrets. */

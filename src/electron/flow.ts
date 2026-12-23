@@ -43,6 +43,8 @@ export interface Wrapper {
   /** Names of the functions the value passes through, outermost first. */
   via: string[];
   inferred: boolean;
+  /** The parameter's default, used by callers that pass nothing. */
+  fallback?: Located | undefined;
 }
 
 export interface Hit {
@@ -264,7 +266,9 @@ export function trace(index: Index, sinkOf: (site: Site) => Sink | null): { hits
     };
     const forward = (parameter: Parameter, at: number, before: StaticText, after: StaticText): void => {
       const target = parameter.function;
-      const wrapper: Wrapper = { argument: at, verb, inferred, prefix: [...prefix, ...before], suffix: [...after, ...suffix], via: [index.names.get(target) ?? "(anonymous)", ...via] };
+      const shape = target.params[parameter.index];
+      const fallback = shape?.type === "AssignmentPattern" ? { module: site.module, scope: parameter.binding.scope, node: shape.right as Node } : undefined;
+      const wrapper: Wrapper = { argument: at, verb, inferred, fallback, prefix: [...prefix, ...before], suffix: [...after, ...suffix], via: [(index.names.get(target) ?? "(anonymous)").slice(0, 80), ...via] };
       const known = wrappers.get(target) ?? [];
       const same = (other: Wrapper) => other.argument === at && other.verb === verb && JSON.stringify([other.prefix, other.suffix]) === JSON.stringify([wrapper.prefix, wrapper.suffix]);
       // A function that forwards in endlessly many ways, as mutual recursion does, is cut off.
@@ -302,7 +306,10 @@ export function trace(index: Index, sinkOf: (site: Site) => Sink | null): { hits
       continue;
     }
     const node = given[argument] as Node | undefined;
-    if (!node) continue;
+    if (!node || (node.type === "Identifier" && node.name === "undefined") || (node.type === "UnaryExpression" && node.operator === "void")) {
+      if (item.fallback) hit(item.fallback, textOf(program, item.fallback));
+      continue;
+    }
     const at: Located = { module: site.module, scope: site.scope, node };
 
     const parts = pieces(unwrap(node));

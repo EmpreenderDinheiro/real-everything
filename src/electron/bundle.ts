@@ -109,11 +109,23 @@ function entryPoints(program: JsProgram): Entries {
 /** Cheap text test before the cost of parsing: the file could reach electron's IPC or window APIs. */
 const MENTIONS = /\b(?:contextBridge|ipcRenderer|ipcMain|BrowserWindow|globalShortcut)\b/;
 const MENTIONS_MODULE = /["'`]electron(?:\/(?:main|renderer|common))?["'`]/;
+const unresolvedElectron = (file: string): string => `Electron APIs are mentioned in ${file} but none could be resolved, so what it does with them is missing.`;
 
-function usedRoots(program: JsProgram, module: Module): Set<string> {
+/** A script written into the page: a `<script>` without `src` that has something in it. */
+function hasInlineScript(html: string): boolean {
+  for (const tag of html.matchAll(/<script\b[^<>]{0,1000}>/gi)) {
+    if (/\ssrc\s*=/i.test(tag[0]) || /\btype\s*=\s*["']?(?:application\/(?:ld\+)?json|importmap)/i.test(tag[0])) continue;
+    const after = html.slice(tag.index + tag[0].length, tag.index + tag[0].length + 200).trimStart();
+    if (after !== "" && !after.startsWith("</")) return true;
+  }
+  return false;
+}
+
+/** The electron exports a file reaches; with `first`, stops looking after one. */
+function usedRoots(program: JsProgram, module: Module, first = false): Set<string> {
   const roots = new Set<string>();
   walk(module.ast, module.scopes, (node, scope) => {
-    if (node.type !== "MemberExpression" && node.type !== "Identifier") return;
+    if ((first && roots.size > 0) || (node.type !== "MemberExpression" && node.type !== "Identifier")) return;
     const [root] = program.electronMember(module, scope, node)?.split(".") ?? [];
     if (root) roots.add(root);
   });
@@ -147,6 +159,7 @@ export async function loadBundle(source: AppSource): Promise<Bundle> {
       const file = pending.pop() as string;
       if (kinds.has(file)) continue;
       kinds.set(file, kind);
+      if (kind === "renderer") renderer.push(file);
       const module = await parse(file);
       if (!module) continue;
       for (const specifier of references(module)) {
@@ -156,6 +169,7 @@ export async function loadBundle(source: AppSource): Promise<Bundle> {
     }
   };
 
+  const renderer: string[] = [];
   let entry: string | null = null;
   if (files.has("package.json")) {
     try {
@@ -185,7 +199,6 @@ export async function loadBundle(source: AppSource): Promise<Bundle> {
   }
 
   // Files nothing names, that still use electron directly.
-  const renderer: string[] = [];
   for (const { path: file } of source.files) {
     if (!isJavaScript(file) || isPackaged(file) || kinds.has(file)) continue;
     const text = await source.readText(file).catch((error: unknown) => {
@@ -198,17 +211,35 @@ export async function loadBundle(source: AppSource): Promise<Bundle> {
       const module = await parse(file);
       if (!module) continue;
       const roots = usedRoots(new JsProgram([module]), module);
-      if (roots.has("contextBridge") || roots.has("ipcRenderer")) kind = "preload";
+      if (roots.has("contextBridge")) kind = "preload";
+      // A page with node integration also uses ipcRenderer; only the name tells an unlisted preload apart.
+      else if (roots.has("ipcRenderer")) kind = /preload/i.test(file) ? "preload" : "renderer";
       else if (roots.has("ipcMain") || roots.has("BrowserWindow") || roots.has("globalShortcut")) kind = "main";
-      if (kind === "renderer") modules.delete(file);
+      if (roots.size === 0) {
+        limitations.push(unresolvedElectron(file));
+        modules.delete(file);
+      } else if (kind === "renderer" && !roots.has("ipcRenderer")) modules.delete(file);
     }
-    if (kind === "renderer") {
+    // A renderer file that reaches electron stays in the program, so its channels are mapped.
+    if (kind === "renderer" && !modules.has(file)) {
       kinds.set(file, kind);
       renderer.push(file);
     } else await load(file, kind);
   }
 
+  const program = new JsProgram(modules.values());
+  for (const module of program.modules.values()) {
+    if (kinds.get(module.file) !== "renderer" && MENTIONS.test(module.code) && MENTIONS_MODULE.test(module.code) && usedRoots(program, module, true).size === 0) limitations.push(unresolvedElectron(module.file));
+  }
+  for (const { path: file } of source.files) {
+    if (!/\.html?$/i.test(file) || isPackaged(file)) continue;
+    if (hasInlineScript(await source.readText(file).catch(() => ""))) {
+      limitations.push(`Scripts written inside HTML files, such as ${file}, are not analysed.`);
+      break;
+    }
+  }
+
   if ([...files].some((file) => file.endsWith(".jsc"))) limitations.push("Compiled V8 bytecode (.jsc) is present and was not analysed.");
   limitations.push(...unresolved);
-  return { program: new JsProgram(modules.values()), kinds, renderer, entry, limitations };
+  return { program, kinds, renderer, entry, limitations };
 }
