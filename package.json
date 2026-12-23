@@ -1,0 +1,38 @@
+{
+  "name": "real-everything",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Software-analysis toolkit for AI agents: CLI and MCP server for Electron and Windows applications.",
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "bin": {
+    "rev": "dist/cli/main.js",
+    "rev-mcp": "dist/mcp/main.js"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE",
+    "THIRD_PARTY_NOTICES.md"
+  ],
+  "scripts": {
+    "build": "node -e \"fs.rmSync('dist',{recursive:true,force:true})\" && tsc -p tsconfig.build.json",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test \"test/**/*.test.ts\"",
+    "check": "npm run typecheck && npm test && npm run build"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.3",
+    "acorn": "^8.19.2",
+    "postcss": "^8.5.35",
+    "postcss-value-parser": "^4.2.0",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "typescript": "^7.1.2"
+  }
+}
