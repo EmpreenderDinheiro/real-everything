@@ -99,12 +99,29 @@ test("does not trust an unpacked directory that is itself a link", async (t) => 
   assert.match(limitations[0] as string, /is a link/);
 });
 
-test("an unpacked file must have the size that was checked", async (t) => {
+test("an unpacked file larger than the header says is read, reported and still limited", async (t) => {
   const root = await tempDir(t);
-  await writeTree(root, { "app.asar": asarContainer({ files: { "big.bin": { size: 1, unpacked: true } } }), "app.asar.unpacked/big.bin": "x".repeat(5000) });
-  const { data, limitations } = (await asarExtract.run({ target: path.join(root, "app.asar"), output: path.join(root, "out"), max_bytes: 10 }, context)) as { data: any; limitations: string[] };
-  assert.equal(data.files, 0);
-  assert.match(limitations[0] as string, /5000 bytes on disk/);
+  await writeTree(root, { "app.asar": asarContainer({ files: { "signed.node": { size: 1, unpacked: true } } }), "app.asar.unpacked/signed.node": "x".repeat(5000) });
+  const extract = async (output: string, max_bytes: number) => (await asarExtract.run({ target: path.join(root, "app.asar"), output: path.join(root, output), max_bytes }, context)) as { data: any; limitations: string[] };
+  const allowed = await extract("a", 5000);
+  assert.deepEqual([allowed.data.files, allowed.data.bytes], [1, 5000]);
+  assert.match(allowed.limitations[0] as string, /5000 bytes on disk/);
+  const refused = await extract("b", 4999);
+  assert.equal(refused.data.files, 0);
+  assert.match(refused.limitations[0] as string, /more than the 4999 allowed/);
+});
+
+test("reports of skipped entries are bounded", async (t) => {
+  const root = await tempDir(t);
+  let node: object = { files: Object.fromEntries(Array.from({ length: 50_000 }, (_, index) => [`:${index}`, {}])) };
+  for (let depth = 0; depth < 16; depth += 1) node = { files: { ["d".repeat(250)]: node } };
+  await writeTree(root, { "app.asar": asarContainer({ files: { deep: node, l: { link: "://".repeat(5000) } } }) });
+  const archive = await openAsar(path.join(root, "app.asar"));
+  t.after(() => archive.close());
+  assert.equal(archive.entries.length, 0);
+  assert.equal(archive.problems.length, 1001);
+  assert.equal(archive.problems.at(-1), "49001 more entries were skipped.");
+  assert.ok(archive.problems.every((problem) => problem.length < 200));
 });
 
 test("one entry that cannot be written does not stop the others", async (t) => {
