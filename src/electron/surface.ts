@@ -7,12 +7,12 @@ import { defineOperation } from "../core/operation.ts";
 import { excerpt } from "../core/redact.ts";
 import { type AppSource, withSource } from "../core/source.ts";
 import type { Evidence } from "../core/types.ts";
-import { type JsProgram, objectProperty, propertyName } from "../js/program.ts";
+import { type JsProgram, propertyName } from "../js/program.ts";
 import type { Node } from "../js/parse.ts";
 import { type Binding, isFunctionNode, walk } from "../js/scope.ts";
 import { type Bundle, loadBundle } from "./bundle.ts";
 import { type Index, type Sink, type Site, indexProgram, trace } from "./flow.ts";
-import { COMPUTED, type Located, constantOf, describeText, filePaths, follow, platformOf, shown, unwrap } from "./values.ts";
+import { COMPUTED, type Located, constantOf, describeText, filePaths, follow, platformOf, property, shown, unwrap } from "./values.ts";
 
 type Value = string | number | boolean | null | Value[] | { [key: string]: Value };
 
@@ -26,6 +26,13 @@ interface Conditional {
 const WINDOW_CLASSES = new Set(["BrowserWindow", "BaseWindow", "WebContentsView", "BrowserView"]);
 const MAX_DEPTH = 8;
 const MAX_TEXT = 200;
+/** Values that repeat each other grow exponentially, so each one read has a budget of nodes. */
+const MAX_NODES = 2000;
+const MAX_CALLS = 100;
+
+interface Budget {
+  left: number;
+}
 
 /** The single object or array a helper function returns, so `new BrowserWindow(options())` still reads. */
 function returned(index: Index, at: Located): Located | null {
@@ -62,15 +69,17 @@ function branches(program: JsProgram, at: Located): { condition: string | null; 
   return [{ condition: null, at }];
 }
 
-function evaluate(index: Index, at: Located, conditional: Conditional[] | null = null, path = "", depth = 0): Value {
+function evaluate(index: Index, at: Located, conditional: Conditional[] | null = null, path = "", depth = 0, budget: Budget = { left: MAX_NODES }): Value {
   const { program } = index;
-  if (depth > MAX_DEPTH) return COMPUTED;
+  if (depth > MAX_DEPTH || --budget.left < 0) return COMPUTED;
   const found = follow(program, at);
   const { node } = found;
-  const next = (child: Node, key: string = path): Value => evaluate(index, { ...found, node: child }, conditional, key, depth + 1);
+  const next = (child: Node, key: string = path): Value => evaluate(index, { ...found, node: child }, conditional, key, depth + 1, budget);
+  const written = unwrap(at.node);
+  const mutated = written.type === "Identifier" && program.resolve(at.module, at.scope, written.name)?.binding.mutated === true;
   switch (node.type) {
     case "Literal":
-      return typeof node.value === "string" ? excerpt(node.value, MAX_TEXT) : typeof node.value === "number" || typeof node.value === "boolean" || node.value === null ? node.value : COMPUTED;
+      return typeof node.value === "string" ? excerpt(node.value.slice(0, 4 * MAX_TEXT), MAX_TEXT) : typeof node.value === "number" || typeof node.value === "boolean" || node.value === null ? node.value : COMPUTED;
     case "Identifier":
       return node.name === "undefined" && !found.scope.lookup("undefined") ? null : COMPUTED;
     case "UnaryExpression": {
@@ -90,18 +99,26 @@ function evaluate(index: Index, at: Located, conditional: Conditional[] | null =
       return file ?? constantOf(program, found) ?? COMPUTED;
     }
     case "ArrayExpression":
+      if (node.elements.length > MAX_NODES) return COMPUTED;
       return node.elements.map((element) => (element && element.type !== "SpreadElement" ? next(element) : element ? COMPUTED : null));
     case "ObjectExpression": {
-      const result: { [key: string]: Value } = {};
+      // Something assigns to its properties later, so what is written here may not be the whole of it.
+      const result: { [key: string]: Value } = mutated ? { "...": COMPUTED } : {};
       for (const property of node.properties) {
+        if (budget.left < 0) {
+          result["..."] = COMPUTED;
+          break;
+        }
         if (property.type === "SpreadElement") {
           for (const branch of branches(program, { ...found, node: property.argument })) {
-            const value = evaluate(index, branch.at, conditional, path, depth + 1);
+            const value = evaluate(index, branch.at, conditional, path, depth + 1, budget);
             const plain = value !== null && typeof value === "object" && !Array.isArray(value);
             if (branch.condition === null) {
               if (plain) Object.assign(result, value);
               else result["..."] = COMPUTED;
-            } else if (plain && conditional) conditional.push({ path, condition: branch.condition, options: value });
+            } else if (plain && conditional) {
+              if (Object.keys(value).length > 0) conditional.push({ path, condition: branch.condition, options: value });
+            }
             else if (value !== false && value !== null) result["..."] = COMPUTED;
           }
           continue;
@@ -123,7 +140,7 @@ function evaluate(index: Index, at: Located, conditional: Conditional[] | null =
       const [file] = filePaths(program, found);
       if (file !== undefined) return file;
       const result = returned(index, found);
-      return result ? evaluate(index, result, conditional, path, depth + 1) : COMPUTED;
+      return result ? evaluate(index, result, conditional, path, depth + 1, budget) : COMPUTED;
     }
   }
 }
@@ -132,18 +149,6 @@ function evaluate(index: Index, at: Located, conditional: Conditional[] | null =
 export function urlTarget(text: string): string {
   const bare = text.split(/[?#]/)[0] as string;
   return bare.replace(/^([a-z][\w+.-]*:\/\/)[^/]*@/i, "$1");
-}
-
-/** A property of an object literal, looking through spreads. */
-function property(program: JsProgram, at: Located, name: string, depth = 0): Located | null {
-  const found = follow(program, at);
-  if (found.node.type !== "ObjectExpression" || depth > MAX_DEPTH) return null;
-  let result: Located | null = null;
-  for (const item of found.node.properties) {
-    if (item.type === "SpreadElement") result = property(program, { ...found, node: item.argument }, name, depth + 1) ?? result;
-    else if (!item.computed && (item.key.type === "Identifier" ? item.key.name : item.key.type === "Literal" ? String(item.key.value) : null) === name) result = { ...found, node: item.value as Node };
-  }
-  return result;
 }
 
 interface MenuItem {
@@ -158,14 +163,14 @@ interface MenuItem {
 /** Later `push` and `unshift` calls on a binding, with the platform they are guarded by. */
 type Additions = Map<Binding, { values: Located[]; condition: string | null }[]>;
 
-function menuItems(index: Index, additions: Additions, at: Located, condition: string | null, depth = 0): MenuItem[] {
+function menuItems(index: Index, additions: Additions, at: Located, condition: string | null, depth = 0, budget: Budget = { left: MAX_NODES }): MenuItem[] {
   const { program } = index;
   const join = (other: string | null): string | null => (condition && other ? `${condition} and ${other}` : (condition ?? other));
   const tagged = (item: MenuItem): MenuItem => (condition ? { ...item, condition } : item);
-  if (depth > MAX_DEPTH * 2) return [tagged({ label: COMPUTED })];
+  if (depth > MAX_DEPTH * 2 || --budget.left < 0) return [tagged({ label: COMPUTED })];
   const written = unwrap(at.node);
   if (written.type === "ConditionalExpression" || (written.type === "LogicalExpression" && written.operator === "&&")) {
-    return branches(program, at).flatMap((branch) => menuItems(index, additions, branch.at, join(branch.condition), depth + 1));
+    return branches(program, at).flatMap((branch) => menuItems(index, additions, branch.at, join(branch.condition), depth + 1, budget));
   }
   const found = follow(program, at);
   const { node } = found;
@@ -173,10 +178,10 @@ function menuItems(index: Index, additions: Additions, at: Located, condition: s
   if (written.type === "Identifier") {
     const binding = at.scope.lookup(written.name);
     for (const addition of (binding && additions.get(binding)) || []) {
-      for (const value of addition.values) more.push(...menuItems(index, additions, value, join(addition.condition), depth + 1));
+      for (const value of addition.values) more.push(...menuItems(index, additions, value, join(addition.condition), depth + 1, budget));
     }
   }
-  const nested = (child: Node, extra: string | null = null): MenuItem[] => menuItems(index, additions, { ...found, node: child }, join(extra), depth + 1);
+  const nested = (child: Node, extra: string | null = null): MenuItem[] => menuItems(index, additions, { ...found, node: child }, join(extra), depth + 1, budget);
   switch (node.type) {
     case "ArrayExpression":
       return [...node.elements.flatMap((element) => (element ? nested(element.type === "SpreadElement" ? element.argument : element) : [])), ...more];
@@ -187,7 +192,7 @@ function menuItems(index: Index, additions: Additions, at: Located, condition: s
         if (value) item[key] = describeText(program, value);
       }
       const submenu = property(program, found, "submenu");
-      if (submenu) item.submenu = menuItems(index, additions, submenu, null, depth + 1);
+      if (submenu) item.submenu = menuItems(index, additions, submenu, null, depth + 1, budget);
       return [tagged(item)];
     }
     case "CallExpression": {
@@ -197,7 +202,7 @@ function menuItems(index: Index, additions: Additions, at: Located, condition: s
         if (method === "concat") return [node.callee.object, ...node.arguments].flatMap((part) => (part.type === "SpreadElement" ? [] : nested(part)));
       }
       const result = returned(index, found);
-      if (result) return menuItems(index, additions, result, condition, depth + 1);
+      if (result) return menuItems(index, additions, result, condition, depth + 1, budget);
       return [tagged({ label: COMPUTED }), ...more];
     }
     case "Literal":
@@ -241,7 +246,11 @@ function callsOnInstances(program: JsProgram, index: Index, created: ReadonlySet
           if (parent.type === "ConditionalExpression" || parent.type === "LogicalExpression" || parent.type === "SequenceExpression") continue;
           const target = parent.type === "VariableDeclarator" ? parent.id : parent.type === "AssignmentExpression" ? parent.left : null;
           const key = target && keyOf(target as Node);
-          if (key) holders.set(key, [...(holders.get(key) ?? []), node]);
+          if (key) {
+            const held = holders.get(key);
+            if (!held) holders.set(key, [node]);
+            else if (held.length < MAX_CALLS) held.push(node);
+          }
           // `a = b = new X()` stores the instance in both.
           if (parent.type !== "AssignmentExpression") break;
         }
@@ -258,13 +267,18 @@ function callsOnInstances(program: JsProgram, index: Index, created: ReadonlySet
         const guard = ancestors.findLast((ancestor) => ancestor.type === "IfStatement");
         const condition = guard?.type === "IfStatement" ? conditionOf(program, { module, scope, node: guard.test }, guard.alternate !== null && guard.alternate !== undefined && node.start >= guard.alternate.start) : null;
         const values = node.arguments.flatMap((argument) => (argument.type === "SpreadElement" ? [] : [{ module, scope, node: argument as Node }]));
-        additions.set(key, [...(additions.get(key) ?? []), { values, condition }]);
+        const list = additions.get(key);
+        if (!list) additions.set(key, [{ values, condition }]);
+        else if (list.length < MAX_CALLS) list.push({ values, condition });
       }
     });
   }
   const calls = new Map<Node, Call[]>();
   for (const { key, method, site } of uses) {
     for (const instance of holders.get(key) ?? []) {
+      const list = calls.get(instance) ?? [];
+      if (list.length >= MAX_CALLS) continue;
+      calls.set(instance, list);
       const args = site.node.arguments.map((argument) => {
         if (argument.type === "SpreadElement") return COMPUTED;
         const at = { module: site.module, scope: site.scope, node: argument as Node };
@@ -272,7 +286,7 @@ function callsOnInstances(program: JsProgram, index: Index, created: ReadonlySet
         if (method === "loadFile") return filePaths(program, at)[0] ?? describeText(program, at);
         return evaluate(index, at);
       });
-      calls.set(instance, [...(calls.get(instance) ?? []), { method, args: method.startsWith("load") ? args.slice(0, 1) : args, evidence: site.module.at(site.node.start) }]);
+      list.push({ method, args: method.startsWith("load") ? args.slice(0, 1) : args, evidence: site.module.at(site.node.start) });
     }
   }
   return { calls, additions };
@@ -426,7 +440,9 @@ export async function analyseSurface(source: AppSource) {
       clientProtocols.push({ scheme: value, method: hit.verb, evidence });
     } else if (hit.verb.startsWith("app.") || hit.verb.startsWith("powerMonitor.")) {
       const events = hit.verb.startsWith("app.") ? appEvents : powerEvents;
-      events.set(value, [...(events.get(value) ?? []), evidence]);
+      const list = events.get(value);
+      if (list) list.push(evidence);
+      else events.set(value, [evidence]);
     } else {
       const [file] = hit.value ? filePaths(program, hit.value) : [];
       childProcesses.push({ method: hit.verb, target: file ?? value, evidence, via: hit.via });
@@ -452,9 +468,8 @@ export async function analyseSurface(source: AppSource) {
   for (const module of program.modules.values()) {
     walk(module.ast, module.scopes, (node, scope) => {
       if (node.type !== "ObjectExpression") return;
-      const preferences = objectProperty(node, "webPreferences");
-      if (!preferences) return;
-      const at = { module, scope, node: preferences };
+      const at = property(program, { module, scope, node }, "webPreferences");
+      if (!at) return;
       for (const [name, weak] of WEAKENING) {
         const found = property(program, at, name);
         if (!found || evaluate(index, found) !== weak) continue;

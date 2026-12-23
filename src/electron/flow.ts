@@ -3,7 +3,7 @@
  * with a literal: they call a minified helper, often from another chunk, that passes its parameter on.
  */
 import type { CallExpression, NewExpression } from "acorn";
-import { type JsProgram, type Module, type StaticText, objectProperty, propertyName } from "../js/program.ts";
+import { type JsProgram, type Module, type StaticText, propertyName } from "../js/program.ts";
 import type { Node } from "../js/parse.ts";
 import { type Binding, type FunctionNode, type Scope, isFunctionNode, walk } from "../js/scope.ts";
 import { type Located, follow, textOf, unwrap } from "./values.ts";
@@ -60,23 +60,34 @@ export interface Hit {
 
 const MAX_DEPTH = 8;
 const MAX_ITEMS = 100_000;
+const MAX_WRAPPERS = 32;
+const MAX_ELEMENTS = 1000;
+const MAX_AFFIX = 16;
+
+const commonExportsOf = new WeakMap<Module, Map<string, Node>>();
 
 /** `exports.name = value` and `module.exports = { name }` at the top level of a CommonJS file. */
-function commonExport(module: Module, name: string): Node | null {
-  let found: Node | null = null;
+function commonExports(module: Module): Map<string, Node> {
+  const known = commonExportsOf.get(module);
+  if (known) return known;
+  const found = new Map<string, Node>();
+  const isExports = (node: Node): boolean =>
+    (node.type === "Identifier" && node.name === "exports") || (node.type === "MemberExpression" && node.object.type === "Identifier" && node.object.name === "module" && propertyName(node) === "exports");
   for (const statement of module.ast.body) {
     if (statement.type !== "ExpressionStatement") continue;
     const expressions = statement.expression.type === "SequenceExpression" ? statement.expression.expressions : [statement.expression];
     for (const expression of expressions) {
       if (expression.type !== "AssignmentExpression" || expression.left.type !== "MemberExpression") continue;
-      const { object } = expression.left;
       const key = propertyName(expression.left);
-      const isExports = (node: Node): boolean =>
-        (node.type === "Identifier" && node.name === "exports") || (node.type === "MemberExpression" && node.object.type === "Identifier" && node.object.name === "module" && propertyName(node) === "exports");
-      if (key === name && isExports(object as Node)) found = expression.right;
-      else if (isExports(expression.left) && expression.right.type === "ObjectExpression") found = objectProperty(expression.right, name) ?? found;
+      if (key !== null && isExports(expression.left.object as Node)) found.set(key, expression.right);
+      else if (isExports(expression.left) && expression.right.type === "ObjectExpression") {
+        for (const property of expression.right.properties) {
+          if (property.type === "Property" && !property.computed && property.key.type === "Identifier") found.set(property.key.name, property.value);
+        }
+      }
     }
   }
+  commonExportsOf.set(module, found);
   return found;
 }
 
@@ -88,15 +99,16 @@ function requiredModule(program: JsProgram, module: Module, node: Node): Module 
   return first?.type === "CallExpression" ? requiredModule(program, module, first) : null;
 }
 
-function exportedFunction(index: Index, module: Module, name: string): FunctionNode | null {
+function exportedFunction(index: Index, module: Module, name: string, hops = 0): FunctionNode | null {
+  if (hops > MAX_DEPTH) return null;
   const target = module.exports.get(name);
   if (target) {
     if ("local" in target) return index.functionAt({ module, scope: module.scopes.root, node: { type: "Identifier", name: target.local, start: 0, end: 0 } });
     const next = index.program.resolveSpecifier(module, target.source);
-    return next && next !== module ? exportedFunction(index, next, target.name) : null;
+    return next && exportedFunction(index, next, target.name, hops + 1);
   }
-  const common = commonExport(module, name);
-  return common && index.functionAt({ module, scope: module.scopes.root, node: common });
+  const common = commonExports(module).get(name);
+  return common ? index.functionAt({ module, scope: module.scopes.root, node: common }) : null;
 }
 
 function functionAt(index: Index, at: Located, hops = 0): FunctionNode | null {
@@ -222,7 +234,7 @@ function pieces(node: Node): (Node | string)[] {
 /** The literal elements of a collection that is iterated, when all of it can be seen. */
 function elements(program: JsProgram, at: Located): Located[] | null {
   const found = follow(program, at);
-  if (found.node.type !== "ArrayExpression") return null;
+  if (found.node.type !== "ArrayExpression" || found.node.elements.length > MAX_ELEMENTS) return null;
   const result: Located[] = [];
   for (const element of found.node.elements) {
     if (!element || element.type === "SpreadElement") return null;
@@ -243,7 +255,8 @@ export function trace(index: Index, sinkOf: (site: Site) => Sink | null): { hits
   }
   // The queue grows while it is read; the bound keeps mutually recursive wrappers from running away.
   let position = 0;
-  for (; position < queue.length && position < MAX_ITEMS; position += 1) {
+  let dropped = false;
+  for (; position < queue.length && position < MAX_ITEMS && hits.length < MAX_ITEMS; position += 1) {
     const item = queue[position] as Wrapper & { site: Site };
     const { site, argument, verb, prefix, suffix, via, inferred } = item;
     const hit = (value: Located | null, text: StaticText, forwarder: FunctionNode | null = null): void => {
@@ -254,7 +267,15 @@ export function trace(index: Index, sinkOf: (site: Site) => Sink | null): { hits
       const wrapper: Wrapper = { argument: at, verb, inferred, prefix: [...prefix, ...before], suffix: [...after, ...suffix], via: [index.names.get(target) ?? "(anonymous)", ...via] };
       const known = wrappers.get(target) ?? [];
       const same = (other: Wrapper) => other.argument === at && other.verb === verb && JSON.stringify([other.prefix, other.suffix]) === JSON.stringify([wrapper.prefix, wrapper.suffix]);
-      if (!known.some(same)) wrappers.set(target, [...known, wrapper]);
+      // A function that forwards in endlessly many ways, as mutual recursion does, is cut off.
+      if (wrapper.prefix.length + wrapper.suffix.length > MAX_AFFIX) return;
+      if (!known.some(same)) {
+        if (known.length >= MAX_WRAPPERS) {
+          dropped = true;
+          return;
+        }
+        wrappers.set(target, [...known, wrapper]);
+      }
       const callers = index.callers.get(target) ?? [];
       if (callers.length === 0 || wrapper.via.length > MAX_DEPTH) {
         hits.push({ site, verb, value: null, text: [...wrapper.prefix, null, ...wrapper.suffix], inferred, via, forwarder: target });
@@ -263,6 +284,10 @@ export function trace(index: Index, sinkOf: (site: Site) => Sink | null): { hits
         const key = `${caller.module.file}:${caller.node.start}:${caller.node.end}:${at}:${verb}:${JSON.stringify([wrapper.prefix, wrapper.suffix])}`;
         if (seen.has(key)) continue;
         seen.add(key);
+        if (queue.length >= MAX_ITEMS) {
+          dropped = true;
+          break;
+        }
         queue.push({ ...wrapper, site: caller });
       }
     };
@@ -300,5 +325,5 @@ export function trace(index: Index, sinkOf: (site: Site) => Sink | null): { hits
     if (list) for (const element of list) hit(element, textOf(program, element));
     else hit(at, textOf(program, at));
   }
-  return { hits, wrappers, truncated: position < queue.length };
+  return { hits, wrappers, truncated: dropped || position < queue.length };
 }

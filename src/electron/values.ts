@@ -16,6 +16,16 @@ export interface Located {
 
 export const COMPUTED = "(computed)";
 const MAX_HOPS = 24;
+/** Expressions that refer to each other can fan out exponentially, so each question has a budget of steps. */
+const MAX_STEPS = 500;
+const MAX_TEXT = 8192;
+
+interface Budget {
+  left: number;
+}
+
+const budgetOf = (): Budget => ({ left: MAX_STEPS });
+const spent = (budget: Budget, hops: number): boolean => hops > MAX_HOPS || --budget.left < 0;
 
 export function unwrap(node: Node): Node {
   if (node.type === "ChainExpression" || node.type === "ParenthesizedExpression") return unwrap(node.expression);
@@ -24,54 +34,62 @@ export function unwrap(node: Node): Node {
 }
 
 /** Follows names and object members to the expression they stand for; stops where that is no longer certain. */
-export function follow(program: JsProgram, at: Located, hops = 0): Located {
+export function follow(program: JsProgram, at: Located, hops = 0, budget: Budget = budgetOf()): Located {
   const node = unwrap(at.node);
   const here = { ...at, node };
-  if (hops > MAX_HOPS) return here;
+  if (spent(budget, hops)) return here;
   if (node.type === "Identifier") {
     const resolved = program.resolve(at.module, at.scope, node.name);
     const value = resolved?.binding.value;
     if (!resolved || !value || value === node) return here;
-    let current = follow(program, { module: resolved.module, scope: resolved.binding.scope, node: value }, hops + 1);
+    let current = follow(program, { module: resolved.module, scope: resolved.binding.scope, node: value }, hops + 1, budget);
     for (const key of resolved.binding.path) {
       const property = current.node.type === "ObjectExpression" ? objectProperty(current.node, key) : null;
       if (!property) return here;
-      current = follow(program, { ...current, node: property }, hops + 1);
+      current = follow(program, { ...current, node: property }, hops + 1, budget);
     }
     return current;
   }
   if (node.type === "MemberExpression" && node.object.type !== "Super") {
     const key = propertyName(node);
     if (key === null) return here;
-    const object = follow(program, { ...at, node: node.object }, hops + 1);
+    // Something assigns to this object's properties, so the written value may not be the current one.
+    if (node.object.type === "Identifier" && program.resolve(at.module, at.scope, node.object.name)?.binding.mutated) return here;
+    const object = follow(program, { ...at, node: node.object }, hops + 1, budget);
     const property = object.node.type === "ObjectExpression" ? objectProperty(object.node, key) : null;
-    return property ? follow(program, { ...object, node: property }, hops + 1) : here;
+    return property ? follow(program, { ...object, node: property }, hops + 1, budget) : here;
   }
   if (node.type === "CallExpression" && node.callee.type === "MemberExpression" && node.callee.object.type === "Identifier" && node.callee.object.name === "Object" && propertyName(node.callee) === "freeze") {
     const [first] = node.arguments;
-    if (first && first.type !== "SpreadElement") return follow(program, { ...at, node: first }, hops + 1);
+    if (first && first.type !== "SpreadElement") return follow(program, { ...at, node: first }, hops + 1, budget);
   }
   return here;
 }
 
 /** Partly known text of an expression; `[null]` when nothing is known. */
-export function textOf(program: JsProgram, at: Located, hops = 0): StaticText {
-  if (hops > MAX_HOPS) return [null];
-  const found = follow(program, at);
+export function textOf(program: JsProgram, at: Located): StaticText {
+  return written(program, at, 0, budgetOf()).parts;
+}
+
+/** `isString` matters for `+`, which adds numbers. */
+function written(program: JsProgram, at: Located, hops: number, budget: Budget): { parts: StaticText; isString: boolean } {
+  const unknown = { parts: [null], isString: false };
+  if (spent(budget, hops)) return unknown;
+  const found = follow(program, at, 0, budget);
   const { node } = found;
+  const next = (child: Node) => written(program, { ...found, node: child }, hops + 1, budget);
+  const string = (parts: StaticText) => (parts.reduce((length, part) => length + (part?.length ?? 0), 0) > MAX_TEXT ? unknown : { parts, isString: true });
   if (node.type === "TemplateLiteral") {
-    const parts: StaticText = [];
-    node.quasis.forEach((quasi, index) => {
-      parts.push(quasi.value.cooked ?? quasi.value.raw);
+    return string(node.quasis.flatMap((quasi, index) => {
       const expression = node.expressions[index];
-      if (expression) parts.push(...textOf(program, { ...found, node: expression }, hops + 1));
-    });
-    return parts;
+      return [quasi.value.cooked ?? quasi.value.raw, ...(expression ? next(expression).parts : [])];
+    }));
   }
   if (node.type === "BinaryExpression" && node.operator === "+" && node.left.type !== "PrivateIdentifier") {
-    return [...textOf(program, { ...found, node: node.left }, hops + 1), ...textOf(program, { ...found, node: node.right }, hops + 1)];
+    const [left, right] = [next(node.left), next(node.right)];
+    return left.isString || right.isString ? string([...left.parts, ...right.parts]) : unknown;
   }
-  return program.text(found.module, found.scope, node) ?? [null];
+  return { parts: program.text(found.module, found.scope, node) ?? [null], isString: node.type === "Literal" && typeof node.value === "string" };
 }
 
 /** Text for output, with a marker for each unknown part. */
@@ -102,12 +120,12 @@ function inside(file: string): string | null {
 }
 
 /** Where a path expression points inside the analysed source. Several results when a condition chooses between them. */
-export function filePaths(program: JsProgram, at: Located, hops = 0): string[] {
-  if (hops > MAX_HOPS) return [];
-  const found = follow(program, at);
+export function filePaths(program: JsProgram, at: Located, hops = 0, budget: Budget = budgetOf()): string[] {
+  if (spent(budget, hops)) return [];
+  const found = follow(program, at, 0, budget);
   const { module, scope, node } = found;
   const directory = path.posix.dirname(module.file);
-  const next = (child: Node): string[] => filePaths(program, { module, scope, node: child }, hops + 1);
+  const next = (child: Node): string[] => filePaths(program, { module, scope, node: child }, hops + 1, budget);
   const only = (file: string | null): string[] => (file === null ? [] : [file]);
   switch (node.type) {
     case "Literal":
@@ -124,9 +142,9 @@ export function filePaths(program: JsProgram, at: Located, hops = 0): string[] {
       return key === "dirname" ? only(inside(directory)) : key === "filename" || key === "url" ? [module.file] : [];
     }
     case "ConditionalExpression":
-      return [...next(node.consequent), ...next(node.alternate)];
+      return [...new Set([...next(node.consequent), ...next(node.alternate)])].slice(0, 8);
     case "LogicalExpression":
-      return [...next(node.left), ...next(node.right)];
+      return [...new Set([...next(node.left), ...next(node.right)])].slice(0, 8);
     case "BinaryExpression": {
       if (node.operator !== "+" || node.left.type === "PrivateIdentifier") return [];
       const suffix = constantOf(program, { module, scope, node: node.right });
@@ -166,11 +184,11 @@ function isPlatform(program: JsProgram, at: Located): boolean {
 }
 
 /** "darwin", or "not darwin", when a test compares process.platform with a literal; null for any other test. */
-export function platformOf(program: JsProgram, at: Located, hops = 0): { platform: string; negated: boolean } | null {
-  if (hops > MAX_HOPS) return null;
-  const found = follow(program, at);
+export function platformOf(program: JsProgram, at: Located, hops = 0, budget: Budget = budgetOf()): { platform: string; negated: boolean } | null {
+  if (spent(budget, hops)) return null;
+  const found = follow(program, at, 0, budget);
   const { node } = found;
-  const recurse = (child: Node) => platformOf(program, { ...found, node: child }, hops + 1);
+  const recurse = (child: Node) => platformOf(program, { ...found, node: child }, hops + 1, budget);
   if (node.type === "UnaryExpression" && node.operator === "!") {
     const inner = recurse(node.argument);
     return inner && { platform: inner.platform, negated: !inner.negated };
@@ -184,4 +202,17 @@ export function platformOf(program: JsProgram, at: Located, hops = 0): { platfor
     }
   }
   return null;
+}
+
+/** A property of an object literal as written, looking through spreads that can be seen. */
+export function property(program: JsProgram, at: Located, name: string, depth = 0, budget: Budget = budgetOf()): Located | null {
+  if (spent(budget, depth)) return null;
+  const found = follow(program, at, 0, budget);
+  if (found.node.type !== "ObjectExpression") return null;
+  let result: Located | null = null;
+  for (const item of found.node.properties) {
+    if (item.type === "SpreadElement") result = property(program, { ...found, node: item.argument }, name, depth + 1, budget) ?? result;
+    else if (!item.computed && (item.key.type === "Identifier" ? item.key.name : item.key.type === "Literal" ? String(item.key.value) : null) === name) result = { ...found, node: item.value as Node };
+  }
+  return result;
 }

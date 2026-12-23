@@ -151,11 +151,19 @@ interface Exposed {
 
 const MAX_MEMBERS = 5000;
 const MAX_MEMBER_DEPTH = 6;
+/** Shared by all members: every one of them may call the same large helper. */
+const MAX_VISITS = 2_000_000;
+const MAX_VISITS_PER_MEMBER = 20_000;
 
 function exposures(index: Index, hits: readonly Hit[], wrappers: Map<FunctionNode, Wrapper[]>, limitations: Set<string>): Exposed {
   const { program } = index;
   const bySite = new Map<Node, Hit[]>();
-  for (const hit of hits) bySite.set(hit.site.node, [...(bySite.get(hit.site.node) ?? []), hit]);
+  for (const hit of hits) {
+    const list = bySite.get(hit.site.node);
+    if (list) list.push(hit);
+    else bySite.set(hit.site.node, [hit]);
+  }
+  let visits = MAX_VISITS;
   const exposedAs = new Map<Hit, string>();
   const forwarders = new Set<FunctionNode>();
   const result: Exposure[] = [];
@@ -173,8 +181,13 @@ function exposures(index: Index, hits: readonly Hit[], wrappers: Map<FunctionNod
       if (target) enter(target, 0);
     }
     while (pending.length > 0) {
+      if (visits <= 0 || visited.size >= MAX_VISITS_PER_MEMBER) {
+        limitations.add("Some exposed members reach more code than is followed; their channels may be incomplete.");
+        break;
+      }
       const { node, depth } = pending.pop() as { node: Node; depth: number };
       if (visited.has(node)) continue;
+      visits -= 1;
       visited.add(node);
       for (const hit of bySite.get(node) ?? []) if (hit.verb.startsWith("ipcRenderer.")) found.add(hit);
       const site = index.siteOf.get(node);
@@ -221,7 +234,7 @@ function exposures(index: Index, hits: readonly Hit[], wrappers: Map<FunctionNod
       for (const property of followed.node.properties) {
         if (property.type === "SpreadElement") {
           const spread = follow(program, { ...followed, node: property.argument });
-          if (spread.node.type === "ObjectExpression") describe(exposure, spread, path, depth);
+          if (spread.node.type === "ObjectExpression" && depth < MAX_MEMBER_DEPTH) describe(exposure, spread, path, depth + 1);
           else limitations.add(`A spread into the exposed global ${exposure.global} could not be followed.`);
           continue;
         }
@@ -236,7 +249,8 @@ function exposures(index: Index, hits: readonly Hit[], wrappers: Map<FunctionNod
     for (const hit of reached(at)) {
       if (hit.forwarder) {
         forwarders.add(hit.forwarder);
-        continue;
+        // `file:${id}` still says something about the channel; a bare pass-through does not.
+        if (hit.text.every((part) => part === null)) continue;
       }
       if (!exposedAs.has(hit)) exposedAs.set(hit, full);
       const channel = shown(hit.text);
@@ -260,6 +274,7 @@ function exposures(index: Index, hits: readonly Hit[], wrappers: Map<FunctionNod
     const parts = textOf(program, { module, scope, node: name });
     const exposure: Exposure = { global: shown(parts), members: [], passthrough: new Map(), evidence: module.at(node.start, member as string) };
     const at = { module, scope, node: api as Node };
+    if (api.type === "Identifier" && program.resolve(module, scope, api.name)?.binding.mutated) limitations.add(`Members are assigned to the exposed global ${exposure.global} after it is written; those are not listed.`);
     const whole = follow(program, at);
     if (whole.node.type === "ObjectExpression") describe(exposure, whole, [], 0);
     else {
@@ -325,14 +340,20 @@ function observe(channelParts: (string | null)[], verb: string, side: ProcessKin
 async function rendererCalls(source: AppSource, bundle: Bundle, exposed: readonly Exposure[], limitations: Set<string>): Promise<Observation[]> {
   const observations: Observation[] = [];
   const byGlobal = new Map<string, Exposure[]>();
-  for (const exposure of exposed) byGlobal.set(exposure.global, [...(byGlobal.get(exposure.global) ?? []), exposure]);
+  for (const exposure of exposed) {
+    const list = byGlobal.get(exposure.global);
+    if (list) list.push(exposure);
+    else byGlobal.set(exposure.global, [exposure]);
+  }
   const globals = new Set(byGlobal.keys());
   if (globals.size === 0) return observations;
   const members = new Map<string, Member[]>();
   for (const exposure of exposed) {
     for (const member of exposure.members) {
       const key = JSON.stringify([exposure.global, member.path]);
-      members.set(key, [...(members.get(key) ?? []), member]);
+      const list = members.get(key);
+      if (list) list.push(member);
+      else members.set(key, [member]);
     }
   }
   for (const file of bundle.renderer) {
@@ -425,7 +446,7 @@ export async function analyseIpc(source: AppSource): Promise<{ data: ReturnType<
   const side = (hit: Hit): ProcessKind => bundle.kinds.get(hit.site.module.file) ?? "main";
   const observations = hits
     // A forwarder that is exposed to the renderer is reported as a passthrough member, not as an unknown channel.
-    .filter((hit) => !hit.forwarder || !forwarders.has(hit.forwarder))
+    .filter((hit) => !hit.forwarder || !forwarders.has(hit.forwarder) || hit.text.some((part) => part !== null))
     .map((hit) => observe(hit.text, hit.verb, side(hit), hit.site.module.at(hit.site.node.start), hit.inferred, hit.via, exposedAs.get(hit)));
   observations.push(...(await rendererCalls(source, bundle, exposed, limitations)));
   const data = assemble(bundle, observations, exposed);

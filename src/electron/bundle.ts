@@ -5,11 +5,11 @@
 import path from "node:path";
 import type { AppSource } from "../core/source.ts";
 import { errorMessage } from "../core/types.ts";
-import { JsProgram, type Module, objectProperty, parseModule, propertyName } from "../js/program.ts";
+import { JsProgram, type Module, parseModule, propertyName } from "../js/program.ts";
 import { type Node, isJavaScript } from "../js/parse.ts";
 import { walk } from "../js/scope.ts";
 import { indexProgram, trace } from "./flow.ts";
-import { type Located, filePaths } from "./values.ts";
+import { type Located, filePaths, property } from "./values.ts";
 
 export type ProcessKind = "main" | "preload" | "utility" | "renderer";
 
@@ -70,18 +70,19 @@ function entryPoints(program: JsProgram): Entries {
   for (const module of program.modules.values()) {
     walk(module.ast, module.scopes, (node, scope) => {
       if (node.type === "ObjectExpression") {
-        const value = objectProperty(node, "preload") ?? objectProperty(node, "preloadPath");
+        const own = (key: string): Node | undefined => node.properties.flatMap((item) => (item.type === "Property" && !item.computed && item.key.type === "Identifier" && item.key.name === key ? [item.value as Node] : [])).at(-1);
+        const value = own("preload") ?? own("preloadPath");
         // Other libraries use `preload` for flags; only report a miss next to window preferences.
-        const preferences = ["contextIsolation", "nodeIntegration", "sandbox"].some((key) => objectProperty(node, key));
-        if (value && !(value.type === "Literal" && typeof value.value !== "string") && !(value.type === "UnaryExpression")) addPreload({ module, scope, node: value }, preferences);
+        const preferences = ["contextIsolation", "nodeIntegration", "sandbox"].some((key) => own(key));
+        if (value && !(value.type === "Literal" && typeof value.value !== "string") && value.type !== "UnaryExpression") addPreload({ module, scope, node: value }, preferences);
       } else if (node.type === "AssignmentExpression" && node.left.type === "MemberExpression" && propertyName(node.left) === "preload") {
         addPreload({ module, scope, node: node.right }, false);
       } else if (node.type === "CallExpression" && node.callee.type === "MemberExpression") {
         const method = propertyName(node.callee);
         const [first] = node.arguments;
         if (method === "registerPreloadScript" && first?.type === "ObjectExpression") {
-          const file = objectProperty(first, "filePath");
-          if (file) addPreload({ module, scope, node: file }, false);
+          const file = property(program, { module, scope, node: first }, "filePath");
+          if (file) addPreload(file, false);
         } else if (method === "setPreloads" && first?.type === "ArrayExpression") {
           for (const element of first.elements) if (element && element.type !== "SpreadElement") addPreload({ module, scope, node: element }, true);
         }
