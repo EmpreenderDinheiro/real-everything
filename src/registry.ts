@@ -5,9 +5,26 @@ import { electronIpc } from "./electron/ipc.ts";
 import { electronRuntime } from "./electron/operations.ts";
 import { electronSurface } from "./electron/surface.ts";
 import { jsInventory } from "./js/inventory.ts";
+import { ledgerDiff, ledgerParity, ledgerRender, ledgerValidate } from "./ledger/operations.ts";
 import { peInspect, peScan } from "./pe/operations.ts";
 import { sqliteSchema } from "./sqlite/schema.ts";
 import { sqliteSources } from "./sqlite/sources.ts";
 
 /** Every operation, exposed identically by the CLI and the MCP server. */
-export const operations: readonly Operation[] = [asarList, asarExtract, jsInventory, electronRuntime, electronIpc, electronSurface, peInspect, peScan, designTokens, sqliteSchema, sqliteSources];
+export const operations: readonly Operation[] = [
+  asarList,
+  asarExtract,
+  jsInventory,
+  electronRuntime,
+  electronIpc,
+  electronSurface,
+  peInspect,
+  peScan,
+  designTokens,
+  sqliteSchema,
+  sqliteSources,
+  ledgerValidate,
+  ledgerRender,
+  ledgerParity,
+  ledgerDiff,
+];
