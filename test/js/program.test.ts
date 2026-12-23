@@ -107,6 +107,7 @@ test("a value that may have changed is unknown", () => {
   assert.deepEqual(argumentsOf("function g(p) { if (q) p = 'x'; f(p) } try {} catch (e) { e = 'y'; f(e) }"), [null, null]);
   assert.deepEqual(argumentsOf("for (const k in o) f(k)"), [null]);
   assert.deepEqual(argumentsOf("const K={open:'a'}; K.open='b'; f(K.open)"), [null]);
+  for (const alias of ["let A=K||{};", "let A,B;A=B=K;", "let A=q?K:z;", "let A;A=(0,K);"]) assert.deepEqual(argumentsOf(`const K={open:'a'}; ${alias} A.open='b'; f(K.open)`), [null], alias);
   assert.deepEqual(argumentsOf("const K={open:'a',...o}; f(K.open)"), [null]);
   assert.deepEqual(argumentsOf("const K={...o,open:'a'}; f(K.open)"), ["a"]);
   assert.deepEqual(argumentsOf("const K={open:'a',['open']:'b'}; f(K.open)"), ["b"]);
@@ -166,4 +167,11 @@ test("a table that any code writes to is not trusted", () => {
   for (const [write, code] of [["import", 'import { K as k } from "./k.js"; k.open = "b"'], ["namespace", 'import * as n from "./k.js"; n.K.open = "b"'], ["namespace call", 'import * as n from "./k.js"; Object.assign(n.K, o)']] as const) {
     assert.equal(lastText({ "main.js": 'import { K } from "./k.js"; f(K.open)', "k.js": table, "other.js": code }), null, write);
   }
+});
+
+test("a pattern shares the names its value may hold", () => {
+  const names = (prefix: string, count: number): string[] => Array.from({ length: count }, (_, index) => prefix + index);
+  const started = performance.now();
+  assert.deepEqual(argumentsOf(`const K={open:'a'}; var {${names("a", 8000).join()}}=K||${names("b", 2000).join("||")}; a7.x=1; f(K.open)`), [null]);
+  assert.ok(performance.now() - started < 3000);
 });

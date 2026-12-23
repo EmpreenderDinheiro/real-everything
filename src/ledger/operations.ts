@@ -6,7 +6,7 @@ import { resolveWritable } from "../core/policy.ts";
 import { redact } from "../core/redact.ts";
 import { readTarget, withSource } from "../core/source.ts";
 import { RevError } from "../core/types.ts";
-import { type Issue, checkAgainstSource, checkLedger } from "./check.ts";
+import { type Issue, checkAgainstSource, checkArtifacts, checkLedger } from "./check.ts";
 import { diffValues } from "./diff.ts";
 import { compareLedgers } from "./parity.ts";
 import { renderLedger, renderParity } from "./render.ts";
@@ -39,7 +39,7 @@ async function save({ policy }: OperationContext, output: string, text: string):
 export const ledgerValidate = defineOperation({
   name: "ledger.validate",
   title: "Check a feature ledger",
-  description: "Checks a feature ledger's format, references and evidence. With the analysed application as `against`, also checks that every evidence pointer exists there and that no passage of the ledger copies its text.",
+  description: "Checks a feature ledger's format, references and evidence. With the analysed application as `against`, also checks that it is the build the ledger was made from, that every evidence pointer exists there and that no passage of the ledger copies its text.",
   input: {
     ledger: z.string().min(1).describe("Ledger JSON file"),
     against: z.string().optional().describe("The application the ledger describes: asar, installed directory or extracted directory"),
@@ -57,6 +57,7 @@ export const ledgerValidate = defineOperation({
     if (input.against === undefined) limitations.push("Evidence pointers and copied text were not checked: no application was given.");
     else {
       await withSource(context.policy, input.against, async (source) => {
+        issues.push(...(await checkArtifacts(parsed.data, source, context.policy)));
         issues.push(...(await checkAgainstSource(parsed.data, source, input.copied_words)));
         limitations.push(...source.problems);
       });

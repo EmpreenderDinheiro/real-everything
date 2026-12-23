@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { test } from "node:test";
 import { UNRESTRICTED } from "../../src/core/policy.ts";
-import { checkAgainstSource, checkLedger } from "../../src/ledger/check.ts";
+import { type Issue, checkAgainstSource, checkLedger } from "../../src/ledger/check.ts";
 import { diffValues } from "../../src/ledger/diff.ts";
 import { ledgerDiff, ledgerParity, ledgerRender, ledgerValidate } from "../../src/ledger/operations.ts";
 import { compareLedgers } from "../../src/ledger/parity.ts";
@@ -139,4 +140,23 @@ test("the operations work on files", async (t) => {
   assert.match(await readFile(at("parity.md"), "utf8"), /50% covered/);
   const diff = await run(ledgerDiff, { before: at("ref.json"), after: at("mine.json") });
   assert.deepEqual([diff.added, diff.removed, diff.changed], [[{ id: "c", title: "c" }], [{ id: "b", title: "b" }], []]);
+});
+
+test("notices a ledger made from another build", async (t) => {
+  const dir = await tempDir(t);
+  const archive = packAsar({ "main.js": "one\n" });
+  await writeTree(dir, { "app/resources/app.asar": archive, "outside.bin": "x" });
+  const app = path.join(dir, "app");
+  const sha256 = createHash("sha256").update(archive).digest("hex");
+  const issuesFor = async (file: string, hash: string, against = app) => {
+    const input = ledger([feature("a")], { subject: { name: "Demo Notes", version: "1.0.0", artifacts: [{ file, sha256: hash }] } });
+    await writeTree(dir, { "ledger.json": JSON.stringify(input) });
+    const { data } = await ledgerValidate.run({ ledger: path.join(dir, "ledger.json"), against, copied_words: 8 }, context);
+    return (data as { issues: Issue[] }).issues.map((issue) => `${issue.severity}: ${issue.message}`);
+  };
+  assert.deepEqual(await issuesFor("resources/app.asar", sha256), []);
+  assert.deepEqual(await issuesFor("resources/app.asar", sha256, path.join(app, "resources", "app.asar")), []);
+  assert.match((await issuesFor("resources/app.asar", "0".repeat(64))).join(), /^error: .*another build/);
+  assert.match((await issuesFor("resources/gone.asar", sha256)).join(), /^warning: .*not checked/);
+  assert.match((await issuesFor("../outside.bin", sha256)).join(), /^warning: .*not checked/);
 });

@@ -81,6 +81,209 @@ test("ASLR needs relocations", () => {
   assert.equal(parsePe(buildPe({ dllCharacteristics: 0x40, characteristics: 0x23 }).bytes).mitigations.aslr, false);
 });
 
+test("high-entropy ASLR needs ASLR", () => {
+  assert.equal(parsePe(buildPe({ dllCharacteristics: 0x20 }).bytes).mitigations.highEntropyAslr, false);
+  assert.equal(parsePe(buildPe({ dllCharacteristics: 0x60, characteristics: 0x23 }).bytes).mitigations.highEntropyAslr, false);
+  assert.equal(parsePe(buildPe({ dllCharacteristics: 0x60 }).bytes).mitigations.highEntropyAslr, true);
+});
+
+const one: PeOptions = { imports: [{ dll: "a.dll", functions: ["One"] }] };
+const oneImport = [{ dll: "a.dll", delayed: false, functions: ["One"] }];
+
+test("raw data beyond a section's virtual size does not shadow the next section", () => {
+  const built = buildPe(one);
+  // .text claims raw data far past the page it occupies, over the addresses of the data section.
+  built.bytes.writeUInt32LE(0x3000, built.sectionHeader(0) + 16);
+  assert.deepEqual(parsePe(built.bytes).imports, oneImport);
+});
+
+test("a raw offset is rounded down to a sector", () => {
+  const built = buildPe(one);
+  built.bytes.writeUInt32LE(0x601, built.sectionHeader(1) + 20);
+  assert.deepEqual(parsePe(built.bytes).imports, oneImport);
+});
+
+/** Lays a built image out as it is loaded, with the data section at its own address, and aligns it below a page. */
+function flatten(options: PeOptions): Buffer {
+  const built = buildPe(options);
+  const data = built.bytes.subarray(0x600);
+  const bytes = Buffer.alloc(0x2000 + data.length);
+  built.bytes.copy(bytes, 0, 0, 0x600);
+  data.copy(bytes, 0x2000);
+  bytes.writeUInt32LE(0x200, 0x98 + 32);
+  for (const [index, address] of [0x1000, 0x2000].entries()) {
+    const header = built.sectionHeader(index);
+    // Both sizes are far smaller than what the tables occupy, which a flat mapping does not care about.
+    bytes.writeUInt32LE(0x10, header + 8);
+    bytes.writeUInt32LE(0x10, header + 16);
+    bytes.writeUInt32LE(address, header + 20);
+  }
+  return bytes;
+}
+
+test("an image aligned below a page is mapped flat, whatever its section sizes say", () => {
+  const image = parsePe(flatten({ imports: [{ dll: "real.dll", functions: ["One"] }] }));
+  assert.deepEqual(image.imports, [{ dll: "real.dll", delayed: false, functions: ["One"] }]);
+  assert.deepEqual(image.problems, []);
+});
+
+test("an image aligned below a page whose sections move is reported", () => {
+  const bytes = flatten(one);
+  bytes.writeUInt32LE(0x600, buildPe().sectionHeader(1) + 20);
+  const { problems } = parsePe(bytes);
+  assert.equal(problems.length, 1);
+  assert.match(problems[0] as string, /Windows refuses this image.*\.rdata/);
+});
+
+test("a flat image maps nothing past its declared size", () => {
+  const bytes = flatten(one);
+  bytes.writeUInt32LE(0x1000, 0x98 + 56);
+  assert.match(parsePe(bytes).problems[0] as string, /outside every section/);
+});
+
+test("debug data is found by its file offset, mapped or not", () => {
+  const built = buildPe({ pdb: "demo.pdb", cet: true });
+  const entries = built.offset(built.tables[6] as number);
+  // The address fields lead nowhere, as for data that is never loaded.
+  for (const index of [0, 1]) built.bytes.writeUInt32LE(0x0900_0000, entries + index * 28 + 20);
+  const image = parsePe(built.bytes);
+  assert.equal(image.pdb, "demo.pdb");
+  assert.equal(image.mitigations.cetShadowStack, true);
+  assert.deepEqual(image.problems, []);
+});
+
+test("reads no more of a debug record than a name needs", () => {
+  // The padding keeps the capped read inside the file.
+  const built = buildPe({ pdb: "demo.pdb", certificate: 8192 });
+  built.bytes.writeUInt32LE(0xffff_ffff, built.offset(built.tables[6] as number) + 16);
+  const image = parsePe(built.bytes);
+  assert.equal(image.pdb, "demo.pdb");
+  assert.deepEqual(image.problems, []);
+});
+
+test("an import table may end in zero-filled memory", () => {
+  const built = buildPe(one);
+  const onDisk = built.offset(built.tables[1] as number) - 0x600 + 20;
+  built.bytes.writeUInt32LE(onDisk, built.sectionHeader(1) + 16);
+  const image = parsePe(built.bytes);
+  assert.deepEqual(image.imports, oneImport);
+  assert.deepEqual(image.problems, []);
+});
+
+test("a table entry can run from one section into the next", () => {
+  const built = buildPe(one);
+  // Twelve bytes of the first descriptor lie in the zeros after .text, the other eight open the data section.
+  built.bytes.writeUInt32LE(0x1ff4, built.directoryEntry(1));
+  built.bytes.writeUInt32LE(0x200a, built.offset(0x2000));
+  built.bytes.writeUInt32LE(0x2010, built.offset(0x2004));
+  const image = parsePe(built.bytes);
+  assert.deepEqual(image.imports, [{ dll: "One", delayed: false, functions: ["One"] }]);
+  assert.deepEqual(image.problems, []);
+});
+
+test("raw data past a section's last page is not part of memory", () => {
+  const built = buildPe({ manifest: " ".repeat(8192) });
+  // The data section occupies one page, and a descriptor's name field falls just after it.
+  built.bytes.writeUInt32LE(0x10, built.sectionHeader(1) + 8);
+  built.bytes.writeUInt32LE(0x2ff4, built.directoryEntry(1));
+  built.bytes.writeUInt32LE(20, built.directoryEntry(1) + 4);
+  const image = parsePe(built.bytes);
+  assert.deepEqual(image.imports, []);
+  assert.ok(!image.problems.some((problem) => problem.startsWith("Import table")));
+});
+
+test("an import table ends at the first descriptor without a name", () => {
+  const built = buildPe(one);
+  built.bytes.writeUInt32LE(0x0900_0000, built.offset(built.tables[1] as number) + 20 + 16);
+  const image = parsePe(built.bytes);
+  assert.deepEqual(image.imports, oneImport);
+  assert.deepEqual(image.problems, []);
+});
+
+test("reads delay descriptors that hold virtual addresses", () => {
+  for (const bits of [32, 64] as const) {
+    const image = parsePe(buildPe({ bits, delayImports: [{ dll: "old.dll", functions: ["Late", 7] }], delayVirtualAddresses: true }).bytes);
+    assert.deepEqual(image.imports, [{ dll: "old.dll", delayed: true, functions: ["Late", "#7"] }]);
+    assert.deepEqual(image.problems, []);
+  }
+});
+
+test("falls back to the address table when there is no lookup table", () => {
+  assert.deepEqual(parsePe(buildPe({ ...one, noLookupTable: true }).bytes).imports, oneImport);
+});
+
+test("only addresses inside the export directory are forwarders", () => {
+  const built = buildPe({ exports: { dll: "a.dll", entries: [{ name: "f" }] } });
+  const rva = built.tables[0] as number;
+  const size = built.bytes.readUInt32LE(built.directoryEntry(0) + 4);
+  const slot = built.offset(rva) + 40;
+  const forwarderAt = (address: number): string | undefined => {
+    built.bytes.writeUInt32LE(address, slot);
+    return parsePe(built.bytes).exports.entries[0]?.forwarder;
+  };
+  assert.equal(forwarderAt(rva + size - 1), "");
+  assert.equal(forwarderAt(rva + size), undefined);
+  assert.equal(forwarderAt(rva - 1), undefined);
+});
+
+test("reads the name from an NB10 record", () => {
+  assert.equal(parsePe(buildPe({ pdb: "old-name.pdb", nb10: true }).bytes).pdb, "old-name.pdb");
+});
+
+test("screen capture needs more than copying bitmaps", () => {
+  const found = (functions: string[]): string[] => capabilitiesOf([{ dll: "gdi32.dll", delayed: false, functions }]).flatMap((capability) => capability.symbols);
+  assert.deepEqual(found(["BitBlt"]), []);
+  assert.deepEqual(found(["GetWindowDC"]), []);
+  assert.deepEqual(found(["BitBlt", "GetWindowDC"]), ["gdi32.dll!BitBlt", "gdi32.dll!GetWindowDC"]);
+  assert.deepEqual(found(["PrintWindow"]), ["gdi32.dll!PrintWindow"]);
+});
+
+test("stops at 4096 imported DLLs", () => {
+  const read = (count: number) => parsePe(buildPe({ imports: Array.from({ length: count }, () => ({ dll: "a.dll", functions: [] })) }).bytes);
+  assert.deepEqual(read(4096).problems, []);
+  const over = read(4097);
+  assert.equal(over.imports.length, 4096);
+  assert.match(over.problems[0] as string, /More than 4096 imported DLLs/);
+});
+
+test("stops at 200000 imported functions", () => {
+  const read = (count: number) => parsePe(buildPe({ imports: [{ dll: "a.dll", functions: Array<number>(count).fill(1) }] }).bytes, { entropy: false });
+  assert.deepEqual(read(200_000).problems, []);
+  const over = read(200_001);
+  assert.equal(over.imports[0]?.functions.length, 200_000);
+  assert.match(over.problems[0] as string, /More than 200000 imported functions/);
+});
+
+test("bounds one name and all names together", () => {
+  const read = (length: number, count: number) => parsePe(buildPe({ imports: [{ dll: "a.dll", functions: Array<string>(count).fill("n".repeat(length)) }] }).bytes, { entropy: false });
+  assert.deepEqual(read(4095, 1).problems, []);
+  assert.match(read(4096, 1).problems[0] as string, /Unterminated name/);
+  assert.match(read(4095, 4200).problems[0] as string, /add up to more/);
+});
+
+test("does not measure overlapping sections over and over", () => {
+  const built = buildPe();
+  built.bytes.writeUInt16LE(5, 0x84 + 2);
+  for (let index = 2; index < 5; index += 1) {
+    // Each extra section covers the whole file.
+    built.bytes.writeUInt32LE(built.bytes.length, built.sectionHeader(index) + 16);
+  }
+  const image = parsePe(built.bytes);
+  assert.deepEqual(image.sections.map((section) => section.entropy === null), [false, false, false, true, true]);
+  assert.equal(image.problems.filter((problem) => problem.includes("sections overlap")).length, 2);
+});
+
+test("stops at 20000 resource entries", () => {
+  const read = (declared: number) => {
+    const built = buildPe({ manifest: " ".repeat(200_000) });
+    built.bytes.writeUInt16LE(declared, built.offset(built.tables[2] as number) + 14);
+    return parsePe(built.bytes, { entropy: false }).problems;
+  };
+  // The name and language levels below the manifest count too.
+  assert.deepEqual(read(19_998), []);
+  assert.match(read(19_999)[0] as string, /More than 20000 resource entries/);
+});
+
 test("capabilities come with the symbols that justify them", () => {
   const found = capabilitiesOf(parsePe(buildPe(full).bytes).imports);
   assert.deepEqual(
