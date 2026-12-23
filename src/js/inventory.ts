@@ -280,10 +280,32 @@ function eitherModifier(node: Node): string[] | null {
 
 /** Whether a modifier key is read anywhere inside; an operand too large to search counts as if it were. */
 function mentionsModifier(node: Node): boolean {
+  let found = mentions.get(node);
+  if (found === undefined) mentions.set(node, (found = searchModifier(node)));
+  return found;
+}
+
+/** An operand is asked about once for every key test beside it. */
+const mentions = new WeakMap<Node, boolean>();
+/** The first two operands of an expression that read a modifier: enough to know whether another one does. */
+const reading = new WeakMap<Node, Node[]>();
+
+function otherMentionsModifier(expression: Node, child: Node): boolean {
+  let found = reading.get(expression);
+  if (!found) {
+    found = [];
+    for (const operand of childrenOf(expression)) if (found.length < 2 && mentionsModifier(operand)) found.push(operand);
+    reading.set(expression, found);
+  }
+  return found.some((operand) => operand !== child);
+}
+
+function searchModifier(node: Node): boolean {
   const pending = [node];
   for (let seen = 0; pending.length > 0; seen += 1) {
     const part = pending.pop() as Node;
-    if (seen >= 200 || modifierOf(part) !== null) return true;
+    // A destructured `metaKey` counts too.
+    if (seen >= 200 || modifierOf(part) !== null || (part.type === "Identifier" && /^(?:meta|ctrl|shift|alt)Key$/.test(part.name))) return true;
     for (const child of childrenOf(part)) pending.push(child);
   }
   return false;
@@ -292,7 +314,7 @@ function mentionsModifier(node: Node): boolean {
 /**
  * Modifiers required, or ruled out, by the operands joined with `&&` to a key test or to a group around it. The other
  * side of an `||` is another way in, so nothing is taken from it. The list is null when it cannot be told: an operand
- * reads a modifier in some other way, or the climb was cut short.
+ * reads a modifier in some other way, anywhere else in the expression, or the climb was cut short.
  */
 function modifiersAround(ancestors: readonly Node[], test: Node): { modifiers: string[] | null; excluded: string[] } {
   const required = new Set<string>();
@@ -300,8 +322,9 @@ function modifiersAround(ancestors: readonly Node[], test: Node): { modifiers: s
   let child = test;
   let budget = 200;
   const floor = Math.max(0, ancestors.length - MAX_UP);
-  let unknown = floor > 0 && ancestors.slice(floor - 1).every((ancestor) => ancestor.type === "LogicalExpression");
-  for (let index = ancestors.length - 1; index >= floor; index -= 1) {
+  let unknown = false;
+  let index = ancestors.length - 1;
+  for (; index >= floor; index -= 1) {
     const ancestor = ancestors[index] as Node;
     if (ancestor.type !== "LogicalExpression") break;
     if (ancestor.operator !== "&&") {
@@ -328,6 +351,13 @@ function modifiersAround(ancestors: readonly Node[], test: Node): { modifiers: s
       unknown = true;
       break;
     }
+    child = ancestor;
+  }
+  // Above the && and || group, a modifier read elsewhere in the expression, as by a ternary's test, may still decide.
+  for (; index >= 0 && !unknown; index -= 1) {
+    const ancestor = ancestors[index] as Node;
+    if (/(?:Statement|Declaration|FunctionExpression|Program)$/.test(ancestor.type)) break;
+    unknown = index < floor || otherMentionsModifier(ancestor, child);
     child = ancestor;
   }
   return { modifiers: unknown ? null : [...required].sort(), excluded: [...excluded].sort() };
