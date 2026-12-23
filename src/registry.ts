@@ -1,21 +1,29 @@
 import { asarExtract, asarList } from "./asar/operations.ts";
 import type { Operation } from "./core/operation.ts";
+import { designTokens } from "./design/tokens.ts";
 import { electronRuntime } from "./electron/operations.ts";
+import { jsInventory } from "./js/inventory.ts";
 import { ledgerDiff, ledgerParity, ledgerRender, ledgerValidate } from "./ledger/operations.ts";
 import { nativeBackends, nativeQuery } from "./native/operations.ts";
 import { peInspect, peScan } from "./pe/operations.ts";
+import { sqliteSchema } from "./sqlite/schema.ts";
+import { sqliteSources } from "./sqlite/sources.ts";
 
 /** Every operation, exposed identically by the CLI and the MCP server. */
 export const operations: readonly Operation[] = [
   asarExtract,
   asarList,
-  nativeBackends,
-  nativeQuery,
+  electronRuntime,
   ledgerDiff,
   ledgerParity,
   ledgerRender,
   ledgerValidate,
-  electronRuntime,
+  nativeBackends,
+  nativeQuery,
   peInspect,
   peScan,
+  designTokens,
+  jsInventory,
+  sqliteSchema,
+  sqliteSources,
 ];
