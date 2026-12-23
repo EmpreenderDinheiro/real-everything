@@ -43,6 +43,7 @@ question is over, or `timeoutMs` passes, the program and everything it started a
 
 On Windows this is a hard stop, so a server cannot save anything on the way out, and it adds a second or two to every
 question. It cannot find what a wrapper started once the wrapper itself has ended: let the wrapper wait for the server.
+On Linux and macOS, Ctrl+C on `rev` does not reach the program, which then has to end by itself when its input closes.
 
 The values are put in as they are. `{name}` inside a longer script or command-line argument is not escaped, and a name
 can come from the analysed program: pass it as an argument of its own.
