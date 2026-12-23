@@ -47,11 +47,12 @@ export class JsProgram {
       if (seen.has(binding)) continue;
       seen.add(binding);
       binding.mutated = true;
-      const { value, valueScope, imported } = binding;
-      if (value?.type === "Identifier") {
-        const origin = this.resolve(module, valueScope, value.name);
+      const { imported } = binding;
+      for (const alias of binding.aliases) {
+        const origin = this.resolve(module, alias.scope, alias.name);
         if (origin) pending.push(origin);
-      } else if (imported?.name === "*") {
+      }
+      if (imported?.name === "*") {
         // Which export was written to is not recorded, so all of them count.
         const target = this.resolveSpecifier(module, imported.source);
         for (const name of target?.exports.keys() ?? []) {
