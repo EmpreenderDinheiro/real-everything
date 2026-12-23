@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import path from "node:path";
 import postcss, { type AtRule, type Rule } from "postcss";
 import valueParser from "postcss-value-parser";
@@ -11,12 +12,24 @@ import { COLOR_FUNCTIONS, colorFromFunction, colorFromWord } from "./colors.ts";
 const MAX_CSS_BYTES = 32 * 1024 * 1024;
 const MAX_VALUE = 300;
 const REM_PX = 16;
+/** A list of themes multiplies every declaration under it, so the copies and the rows are both limited. */
+const MAX_THEME_COPIES = 500_000;
+const MAX_PROPERTY_ROWS = 10_000;
+/** Conditions are repeated in keys and labels; past this length they are cut, and told apart by a digest. */
+const MAX_CONDITION = 200;
 
 export type TokenKind = "color" | "length" | "duration" | "easing" | "shadow" | "font" | "number" | "other";
 
-interface Definition {
+/** One theme, or component rule, under one condition. Built once and shared by every declaration there. */
+interface Target {
   /** As reported: the theme, and the condition it sits under. */
-  scope: string;
+  label: string;
+  /** The theme table its definitions are looked up in; null for a component rule. */
+  table: string | null;
+}
+
+interface Definition {
+  targets: readonly Target[];
   name: string;
   raw: string;
   context: Context;
@@ -46,8 +59,10 @@ export interface Place {
   themes: string[];
   /** Theme its var() is looked up in. */
   lookup: string;
-  /** Media and container queries it sits under, other than the colour scheme. */
+  /** Media and container queries it sits under, other than the colour scheme, cut when long. */
   condition: string;
+  /** Tells conditions apart: the whole text while it is short. */
+  conditionKey: string;
   scheme: string;
 }
 
@@ -132,7 +147,7 @@ interface Level {
   conditions: number;
 }
 
-const OUTSIDE: Level = { place: { themes: [":root"], lookup: ":root", condition: "", scheme: "" }, named: null, ruled: false, conditions: 0 };
+const OUTSIDE: Level = { place: { themes: [":root"], lookup: ":root", condition: "", conditionKey: "", scheme: "" }, named: null, ruled: false, conditions: 0 };
 /** Each block is worked out once, from its parent: repeating the outer levels for every inner rule is quadratic. */
 const levels = new WeakMap<object, Level>();
 const MAX_CONDITIONS = 8;
@@ -146,8 +161,12 @@ function levelInside(outer: Level, node: postcss.Container | postcss.Document): 
     const conditional = (/^(?:media|container)$/i.test(at.name) && !/^\s*(?:screen|all)\s*$/i.test(at.params)) || (/^supports$/i.test(at.name) && /(?:^|[\s(])not[\s(]/i.test(at.params));
     if (!conditional || outer.conditions > MAX_CONDITIONS) return outer;
     const next = outer.conditions === MAX_CONDITIONS ? "…" : `@${at.name.toLowerCase()} ${at.params.slice(0, 200)}`;
-    const condition = outer.place.condition === "" ? next : `${outer.place.condition} ${next}`;
-    return { ...outer, conditions: outer.conditions + 1, place: { ...outer.place, condition } };
+    const join = (before: string): string => (before === "" ? next : `${before} ${next}`);
+    let condition = join(outer.place.condition);
+    if (condition.length > MAX_CONDITION) condition = `${condition.slice(0, MAX_CONDITION)}…`;
+    let conditionKey = join(outer.place.conditionKey);
+    if (conditionKey.length > MAX_CONDITION) conditionKey = createHash("sha256").update(conditionKey).digest("base64");
+    return { ...outer, conditions: outer.conditions + 1, place: { ...outer.place, condition, conditionKey } };
   }
   if (node.type !== "rule") return outer;
   const own = themesOf(node as Rule);
@@ -176,12 +195,14 @@ export function placeOf(rule: postcss.Container | postcss.Document | undefined):
 
 const schemed = (scheme: string, theme: string): string => (scheme === "" ? theme : `prefers-color-scheme: ${scheme} ${theme}`);
 
+const tableKey = (place: Place, theme: string): string => (place.conditionKey === "" ? theme : `${place.conditionKey}|${theme}`);
+
 /** Where to look, nearest first: the colour scheme's own tables, then the theme's, then the root; conditional ones before plain. */
 function tablesFor(place: Place): string[] {
   const names = [...new Set([...(place.scheme === "" ? [] : [schemed(place.scheme, place.lookup), schemed(place.scheme, ":root")]), place.lookup, ":root"])];
   // A light theme under its own attribute stands in only for what :root does not say.
   if (place.lookup === ":root") names.push("[data-theme=light]", ".light");
-  return place.condition === "" ? names : [...names.map((name) => `${place.condition}|${name}`), ...names];
+  return place.conditionKey === "" ? names : [...names.map((name) => tableKey(place, name)), ...names];
 }
 
 /* ---- var() ---- */
@@ -499,6 +520,25 @@ export const designTokens = defineOperation({
       /** Theme name to the custom properties defined for it; complete only once every sheet is read. */
       const table = new Map<string, Map<string, string>>();
       let contexts = 0;
+      /** Table names per place a var() can be looked up from, and targets per condition and theme. */
+      const lookups = new Map<string, string[]>();
+      const targets = new Map<string, Map<string, Target>>();
+      const targetsOf = (place: Place): Target[] => {
+        let under = targets.get(place.conditionKey);
+        if (!under) targets.set(place.conditionKey, (under = new Map()));
+        const component = schemed(place.scheme, place.lookup === ":root" ? "component" : `${place.lookup} component`);
+        const names = place.themes.length > 0 ? place.themes.map((theme) => schemed(place.scheme, theme)) : [component];
+        return names.map((name) => {
+          let target = under.get(name);
+          if (!target) {
+            const label = printable(place.condition === "" ? name : `${name} ${place.condition}`, 120) ?? "component";
+            under.set(name, (target = { label, table: place.themes.length > 0 ? tableKey(place, name) : null }));
+          }
+          return target;
+        });
+      };
+      let copies = 0;
+      let firstThemeOnly = 0;
       const measures: Measures = {
         colors: new Map(),
         tallies: Object.fromEntries(CATEGORIES.map((category) => [category, new Tally()])) as Measures["tallies"],
@@ -526,7 +566,7 @@ export const designTokens = defineOperation({
         if (blocks.length === 0) continue;
         const sheet: Sheet = { path: entry.path, bytes: entry.size, rules: 0, declarations: 0, customProperties: 0, status: "parsed" };
         files.push(sheet);
-        const rules = new WeakMap<object, { place: Place; context: Context; properties?: Set<string> }>();
+        const rules = new WeakMap<object, { place: Place; context: Context; targets?: Target[]; properties?: Set<string> }>();
         const owned = new WeakMap<object, Map<string, string>>();
         for (const block of blocks) {
           let root: postcss.Root;
@@ -566,7 +606,9 @@ export const designTokens = defineOperation({
                     }
                     if (names.size > 0) own.push(names);
                   }
-                  const tables = tablesFor(place);
+                  const lookup = `${place.scheme}\n${place.lookup}\n${place.conditionKey}`;
+                  let tables = lookups.get(lookup);
+                  if (!tables) lookups.set(lookup, (tables = tablesFor(place)));
                   const get = (name: string): string | undefined => {
                     for (const names of own) {
                       const near = names.get(name);
@@ -580,7 +622,7 @@ export const designTokens = defineOperation({
                     return undefined;
                   };
                   // Rules with no names of their own see the same thing and can share what was resolved.
-                  const key = own.length > 0 ? `rule ${(contexts += 1)}` : tables.join("\n");
+                  const key = own.length > 0 ? `rule ${(contexts += 1)}` : lookup;
                   rules.set(parent, (rule = { place, context: { key, get } }));
                 }
                 const { place, context } = rule;
@@ -588,11 +630,16 @@ export const designTokens = defineOperation({
                   if (!property.startsWith("--tw-")) sheet.customProperties += 1;
                   // Unsetting a name gives it no value to report or to look up.
                   if (UNSET.test(value)) return;
-                  const theme = schemed(place.scheme, place.themes[0] ?? (place.lookup === ":root" ? "component" : `${place.lookup} component`));
-                  const scopes = place.themes.length > 0 ? place.themes.map((name) => schemed(place.scheme, name)) : [theme];
-                  for (const scope of scopes) definitions.push({ scope: place.condition === "" ? scope : `${scope} ${place.condition}`, name: property, context, evidence, raw: value });
-                  for (const name of place.themes) {
-                    const key = place.condition === "" ? schemed(place.scheme, name) : `${place.condition}|${schemed(place.scheme, name)}`;
+                  rule.targets ??= targetsOf(place);
+                  let under: readonly Target[] = rule.targets;
+                  if (under.length > 1 && copies + under.length > MAX_THEME_COPIES) {
+                    under = under.slice(0, 1);
+                    firstThemeOnly += 1;
+                  }
+                  copies += under.length;
+                  definitions.push({ targets: under, name: property, context, evidence, raw: value });
+                  for (const { table: key } of under) {
+                    if (key === null) continue;
                     let names = table.get(key);
                     if (!names) table.set(key, (names = new Map()));
                     names.set(property, value);
@@ -612,22 +659,41 @@ export const designTokens = defineOperation({
 
       const resolve = resolver();
 
-      const properties = new Map<string, { scope: string; name: string; value: string; kind: TokenKind; resolved: boolean; count: number; evidence: Evidence }>();
+      interface PropertyRow { scope: string; name: string; value: string; kind: TokenKind; resolved: boolean; count: number; evidence: Evidence }
+      const properties: PropertyRow[] = [];
+      /** Scope label, then name and value, so that the label is not copied into a key per definition. */
+      const listed = new Map<string, Map<string, PropertyRow>>();
+      let unlisted = 0;
       for (const definition of definitions) {
         if (definition.name.startsWith("--tw-")) continue;
         const full = resolve(definition.raw, definition.context);
         const value = shown(full ?? definition.raw);
         const name = printable(definition.name, 80);
         if (value === null || name === null || (full !== null && KEYWORD.test(full))) continue;
-        const scope = printable(definition.scope, 120) ?? "component";
-        const key = `${scope}\n${name}\n${value}`;
-        const row = properties.get(key);
-        if (row) {
-          row.count += 1;
-          continue;
+        const key = `${name}\n${value}`;
+        let described: Pick<PropertyRow, "kind" | "resolved"> | undefined;
+        let colors: string[] = [];
+        for (const { label: scope } of definition.targets) {
+          let rows = listed.get(scope);
+          if (!rows) listed.set(scope, (rows = new Map()));
+          const row = rows.get(key);
+          if (row) {
+            row.count += 1;
+            continue;
+          }
+          if (properties.length >= MAX_PROPERTY_ROWS) {
+            unlisted += 1;
+            continue;
+          }
+          if (!described) {
+            described = { kind: kindOf(name, full ?? ""), resolved: full !== null };
+            if (full !== null) colors = colorsIn(definition.name, full);
+          }
+          const added: PropertyRow = { scope, name, value, ...described, count: 1, evidence: definition.evidence };
+          rows.set(key, added);
+          properties.push(added);
+          for (const color of colors) colorRow(measures, color, definition.name, definition.evidence, "definitions");
         }
-        properties.set(key, { scope, name, value, kind: kindOf(name, full ?? ""), resolved: full !== null, count: 1, evidence: definition.evidence });
-        if (full !== null) for (const color of colorsIn(definition.name, full)) colorRow(measures, color, definition.name, definition.evidence, "definitions");
       }
 
       for (const use of uses) {
@@ -656,6 +722,8 @@ export const designTokens = defineOperation({
       if (files.length === 0) limitations.push("No CSS files or style blocks in the target.");
       if (measures.unresolved > 0) limitations.push(`${measures.unresolved} declarations use a var() with no value in their rule, theme or :root, or in a cycle, and were not measured.`);
       if (measures.longCalc > 0) limitations.push(`${measures.longCalc} computed lengths are too long to report and were not measured.`);
+      if (firstThemeOnly > 0) limitations.push(`${firstThemeOnly} declarations under lists of themes are recorded under the first theme only: copies for the others stop at ${MAX_THEME_COPIES}.`);
+      if (unlisted > 0) limitations.push(`customProperties stops at ${MAX_PROPERTY_ROWS} rows: ${unlisted} further definitions are left out, of it and of the colour definition counts.`);
       limitations.push(
         "Only data-theme, data-mode and data-color-scheme are read as theme attributes: rules under an app's own, such as [data-x-theme=…], count as component rules.",
         "color-mix() values are left out of the colours.",
@@ -667,7 +735,7 @@ export const designTokens = defineOperation({
       return {
         data: {
           files,
-          customProperties: [...properties.values()],
+          customProperties: properties,
           colors,
           typography: { families: rows.fontFamilies, sizes: rows.fontSizes, weights: rows.fontWeights, lineHeights: rows.lineHeights, letterSpacing: rows.letterSpacing },
           spacing: rows.spacing,
