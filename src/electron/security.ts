@@ -1,12 +1,12 @@
 /**
- * Window preferences that weaken the sandbox. A finding is confirmed only when the written value is certain
- * to be the one used; conditions and later writes make it inferred, and say why.
+ * Window preferences that weaken the sandbox. A finding is confirmed only when the value is written in the
+ * window's constructor call, or in a constant used nowhere else; anything else is inferred, and says why.
  */
 import type { Evidence } from "../core/types.ts";
 import type { JsProgram } from "../js/program.ts";
 import type { Node } from "../js/parse.ts";
-import { walk } from "../js/scope.ts";
-import { COMPUTED, type Located, conditionOf, constantOf, follow, unwrap } from "./values.ts";
+import { type Binding, type Scope, walk } from "../js/scope.ts";
+import { COMPUTED, type Located, type Trail, conditionOf, constantOf, follow, unwrap } from "./values.ts";
 import { type Write, type Writes, reachCondition } from "./writes.ts";
 
 export const WEAKENING: ReadonlyMap<string, boolean> = new Map([
@@ -42,6 +42,7 @@ interface Reading {
   budget: number;
 }
 
+const WINDOW_CLASSES = /^(?:BrowserWindow|BaseWindow|WebContentsView|BrowserView)$/;
 const MAX_DEPTH = 8;
 const MAX_STEPS = 400;
 
@@ -62,18 +63,25 @@ function set(reading: Reading, name: string, candidate: Candidate): void {
   reading.state.set(name, [...known.slice(-8), candidate]);
 }
 
+/** What the bindings passed through on the way to a value say about it. */
+function traced(program: JsProgram, writes: Writes, at: Located) {
+  const trail: { binding: Binding; base: boolean }[] = [];
+  const follower: Trail = (binding, base) => trail.push({ binding, base });
+  const found = follow(program, at, 0, undefined, follower);
+  const conditions = trail.flatMap(({ binding }) => writes.conditional.get(binding) ?? []);
+  const changed = trail.some(({ binding, base }) => base && (binding.mutated || writes.passed.has(binding)));
+  return { found, trail, conditions, doubts: changed ? ["the object it comes from may be written to"] : [] };
+}
+
 function candidateOf(program: JsProgram, writes: Writes, at: Located, conditions: string[], doubts: string[]): Candidate {
-  const written = unwrap(at.node);
-  const binding = written.type === "Identifier" ? program.resolve(at.module, at.scope, written.name)?.binding : null;
-  const assigned = binding && writes.conditional.get(binding);
-  const found = follow(program, at);
-  const { node } = found;
+  const origin = traced(program, writes, at);
+  const { node } = origin.found;
   let value: Candidate["value"] = null;
   if (node.type === "Literal") value = typeof node.value === "boolean" ? node.value : node.value === null ? "unset" : null;
   else if (node.type === "UnaryExpression" && node.operator === "!" && node.argument.type === "Literal") value = !node.argument.value;
   else if ((node.type === "Identifier" && node.name === "undefined") || (node.type === "UnaryExpression" && node.operator === "void")) value = "unset";
   // The evidence is where the preference is written, not where its value comes from.
-  return { value, at, conditions: assigned ? [...conditions, assigned] : conditions, doubts };
+  return { value, at, conditions: [...conditions, ...origin.conditions], doubts: [...doubts, ...origin.doubts] };
 }
 
 /** Applies what one expression says about the preferences onto what is already known. */
@@ -98,10 +106,9 @@ function read(program: JsProgram, writes: Writes, reading: Reading, at: Located,
     branch(written.right, COMPUTED);
     return;
   }
-  const binding = written.type === "Identifier" ? program.resolve(at.module, at.scope, written.name)?.binding : null;
-  const assigned = binding && writes.conditional.get(binding);
-  const within = assigned ? [...conditions, assigned] : conditions;
-  const found = follow(program, at);
+  const origin = traced(program, writes, at);
+  const within = [...conditions, ...origin.conditions];
+  const { found } = origin;
   const { node } = found;
   if (node.type === "ObjectExpression") {
     for (const property of node.properties) {
@@ -116,10 +123,14 @@ function read(program: JsProgram, writes: Writes, reading: Reading, at: Located,
   } else if (!(node.type === "Literal" && !node.value) && !(node.type === "Identifier" && node.name === "undefined") && !(node.type === "UnaryExpression" && node.operator === "void")) {
     unknown();
   }
-  if (!binding) return;
-  const later = writes.properties.get(binding) ?? [];
-  if (binding.mutated && later.length === 0) doubtAll(reading, "the object is written to later");
-  apply(program, writes, reading, later, 0, within);
+  for (const doubt of origin.doubts) doubtAll(reading, doubt);
+  for (const { binding, base } of origin.trail) {
+    if (base) continue;
+    const later = writes.properties.get(binding) ?? [];
+    if (binding.mutated && later.length === 0) doubtAll(reading, "the object is written to later");
+    if (writes.passed.has(binding)) doubtAll(reading, "the object is passed to a function, which may change it");
+    apply(program, writes, reading, later, 0, within);
+  }
 }
 
 /** Writes made to the object after it is written; `skip` is how many names of the path lead to it. */
@@ -139,9 +150,53 @@ function apply(program: JsProgram, writes: Writes, reading: Reading, later: read
   }
 }
 
+/**
+ * The values written in a window's constructor call, or in a constant whose only use leads there: the ones
+ * nothing can change on the way.
+ */
+function writtenInPlace(program: JsProgram): Set<Node> {
+  const uses = new Map<Binding, number>();
+  const windows: Located[] = [];
+  for (const module of program.modules.values()) {
+    walk(module.ast, module.scopes, (node, scope, ancestors) => {
+      if (node.type === "NewExpression" && WINDOW_CLASSES.test(program.electronMember(module, scope, node.callee as Node) ?? "")) {
+        const [first] = node.arguments;
+        if (first && first.type !== "SpreadElement") windows.push({ module, scope, node: first as Node });
+      }
+      if (node.type !== "Identifier") return;
+      const parent = ancestors.at(-1);
+      if (parent?.type === "VariableDeclarator" && parent.id === node) return;
+      if (parent?.type === "MemberExpression" && parent.property === node && !parent.computed) return;
+      if (parent?.type === "Property" && parent.key === node && !parent.computed) return;
+      const binding = program.resolve(module, scope, node.name)?.binding;
+      if (binding) uses.set(binding, (uses.get(binding) ?? 0) + 1);
+    });
+  }
+  const found = new Set<Node>();
+  const mark = (scope: Scope, node: Node, depth: number): void => {
+    if (depth > MAX_DEPTH * 2) return;
+    found.add(node);
+    const written = unwrap(node);
+    if (written.type === "ObjectExpression") {
+      for (const item of written.properties) mark(scope, (item.type === "SpreadElement" ? item.argument : item.value) as Node, depth + 1);
+    } else if (written.type === "ConditionalExpression") {
+      mark(scope, written.consequent, depth + 1);
+      mark(scope, written.alternate, depth + 1);
+    } else if (written.type === "LogicalExpression") {
+      mark(scope, written.right, depth + 1);
+    } else if (written.type === "Identifier") {
+      const binding = scope.lookup(written.name);
+      if (binding?.kind === "const" && binding.value && binding.path.length === 0 && uses.get(binding) === 1) mark(binding.valueScope, binding.value, depth + 1);
+    }
+  };
+  for (const window of windows) mark(window.scope, window.node, 0);
+  return found;
+}
+
 export function securityFindings(program: JsProgram, writes: Writes): { findings: Finding[]; undecided: string[] } {
   const findings = new Map<string, Finding>();
   const undecided = new Set<string>();
+  const inPlace = writtenInPlace(program);
   const report = (reading: Reading, file: string): void => {
     if (reading.undecided) undecided.add(file);
     for (const [preference, candidates] of reading.state) {
@@ -153,6 +208,7 @@ export function securityFindings(program: JsProgram, writes: Writes): { findings
         const key = `${preference}:${evidence.file}:${evidence.offset}`;
         const conditions = [...new Set(candidate.conditions)];
         const doubts = [...new Set(candidate.doubts)];
+        if (!inPlace.has(candidate.at.node)) doubts.push("it may be changed before use");
         const inferred = conditions.length > 0 || doubts.length > 0;
         if (findings.get(key)?.confidence === "inferred") continue;
         findings.set(key, {

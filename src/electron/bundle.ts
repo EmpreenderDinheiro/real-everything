@@ -109,6 +109,26 @@ function entryPoints(program: JsProgram): Entries {
 /** Cheap text test before the cost of parsing: the file could reach electron's IPC or window APIs. */
 const MENTIONS = /\b(?:contextBridge|ipcRenderer|ipcMain|BrowserWindow|globalShortcut)\b/;
 const MENTIONS_MODULE = /["'`]electron(?:\/(?:main|renderer|common))?["'`]/;
+/** Properties that only electron is likely to have. */
+const USES = /\.\s{0,8}(?:ipcMain|ipcRenderer|BrowserWindow|contextBridge|globalShortcut)\b|\{[^{}]{0,200}\b(?:ipcMain|ipcRenderer|BrowserWindow|contextBridge|globalShortcut)\b/;
+const USE_NAME = /^(?:ipcMain|ipcRenderer|BrowserWindow|contextBridge|globalShortcut)$/;
+/** A file of a split bundle, loaded by the bundler's runtime and so named by no import. */
+const CHUNK = /\bexports\.(?:modules|ids)\s{0,8}=|webpackChunk/;
+
+/** Uses of those names on values that lead to no package at all. */
+function lostUses(program: JsProgram, module: Module): number {
+  let count = 0;
+  walk(module.ast, module.scopes, (node, scope) => {
+    if (node.type === "MemberExpression") {
+      if (node.object.type !== "Super" && USE_NAME.test(propertyName(node) ?? "") && !program.packageMember(module, scope, node.object)) count += 1;
+    } else if (node.type === "VariableDeclarator" && node.id.type === "ObjectPattern" && node.init) {
+      const names = node.id.properties.filter((item) => item.type === "Property" && item.key.type === "Identifier" && USE_NAME.test(item.key.name)).length;
+      if (names > 0 && !program.packageMember(module, scope, node.init)) count += names;
+    }
+  });
+  return count;
+}
+
 const unresolvedElectron = (file: string): string => `Electron APIs are mentioned in ${file} but none could be resolved, so what it does with them is missing.`;
 
 /** A script written into the page: a `<script>` without `src` that has something in it. */
@@ -199,6 +219,8 @@ export async function loadBundle(source: AppSource): Promise<Bundle> {
   }
 
   // Files nothing names, that still use electron directly.
+  const chunks: Module[] = [];
+  const lost = new Map<string, number>();
   for (const { path: file } of source.files) {
     if (!isJavaScript(file) || isPackaged(file) || kinds.has(file)) continue;
     const text = await source.readText(file).catch((error: unknown) => {
@@ -207,6 +229,12 @@ export async function loadBundle(source: AppSource): Promise<Bundle> {
     });
     if (text === null) continue;
     let kind: ProcessKind = "renderer";
+    if (USES.test(text) && CHUNK.test(text)) {
+      // What it uses is only known once it is read together with the module tables.
+      const module = await parse(file);
+      if (module) chunks.push(module);
+      continue;
+    }
     if (MENTIONS.test(text) && MENTIONS_MODULE.test(text)) {
       const module = await parse(file);
       if (!module) continue;
@@ -222,12 +250,35 @@ export async function loadBundle(source: AppSource): Promise<Bundle> {
     }
     // A renderer file that reaches electron stays in the program, so its channels are mapped.
     if (kind === "renderer" && !modules.has(file)) {
+      if (USES.test(text)) {
+        // Read on its own and dropped again; a file that does not parse is not worth keeping either.
+        const module = await parse(file);
+        const count = module ? lostUses(new JsProgram([module]), module) : 0;
+        if (count > 0) lost.set(file, count);
+        modules.delete(file);
+      }
       kinds.set(file, kind);
       renderer.push(file);
     } else await load(file, kind);
   }
 
   const program = new JsProgram(modules.values());
+  for (const module of chunks) {
+    if (kinds.has(module.file)) continue;
+    const roots = usedRoots(program, module);
+    const kind: ProcessKind = roots.has("contextBridge") ? "preload" : roots.has("ipcMain") || roots.has("BrowserWindow") || roots.has("globalShortcut") ? "main" : "renderer";
+    kinds.set(module.file, kind);
+    if (kind === "renderer") renderer.push(module.file);
+  }
+  for (const module of program.modules.values()) {
+    const count = USES.test(module.code) ? lostUses(program, module) : 0;
+    if (count > 0) lost.set(module.file, count);
+  }
+  if (lost.size > 0) {
+    const total = [...lost.values()].reduce((sum, count) => sum + count, 0);
+    const files = [...lost.keys()].sort();
+    limitations.push(`${total} uses of names such as .ipcMain or .BrowserWindow are on values that could not be traced to a package, so they are not mapped (${files.slice(0, 5).join(", ")}${files.length > 5 ? " and other files" : ""}).`);
+  }
   for (const module of program.modules.values()) {
     if (kinds.get(module.file) !== "renderer" && MENTIONS.test(module.code) && MENTIONS_MODULE.test(module.code) && usedRoots(program, module, true).size === 0) limitations.push(unresolvedElectron(module.file));
   }

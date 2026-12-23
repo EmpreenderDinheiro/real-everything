@@ -6,7 +6,7 @@ import type { CallExpression, NewExpression } from "acorn";
 import { type JsProgram, type Module, type StaticText, propertyName } from "../js/program.ts";
 import type { Node } from "../js/parse.ts";
 import { type Binding, type FunctionNode, type Scope, isFunctionNode, walk } from "../js/scope.ts";
-import { type Located, follow, textOf, unwrap } from "./values.ts";
+import { type Located, follow, nameKey, textOf, unwrap } from "./values.ts";
 
 export interface Site {
   module: Module;
@@ -53,7 +53,8 @@ export interface Hit {
   verb: string;
   /** The supplying expression; null when it cannot be seen. */
   value: Located | null;
-  text: StaticText;
+  /** Read when wanted: a hundred thousand long texts would not fit in memory. */
+  text: () => StaticText;
   inferred: boolean;
   via: string[];
   /** Set when a function forwards its parameter and no caller of it was found. */
@@ -250,6 +251,12 @@ export function trace(index: Index, sinkOf: (site: Site) => Sink | null): { hits
   const hits: Hit[] = [];
   const wrappers = new Map<FunctionNode, Wrapper[]>();
   const queue: (Wrapper & { site: Site })[] = [];
+  const affixes = new WeakMap<Wrapper, string>();
+  const affixOf = (wrapper: Wrapper): string => {
+    let found = affixes.get(wrapper);
+    if (found === undefined) affixes.set(wrapper, (found = nameKey(JSON.stringify([wrapper.prefix, wrapper.suffix]))));
+    return found;
+  };
   const seen = new Set<string>();
   for (const site of index.sites) {
     const sink = sinkOf(site);
@@ -261,8 +268,8 @@ export function trace(index: Index, sinkOf: (site: Site) => Sink | null): { hits
   for (; position < queue.length && position < MAX_ITEMS && hits.length < MAX_ITEMS; position += 1) {
     const item = queue[position] as Wrapper & { site: Site };
     const { site, argument, verb, prefix, suffix, via, inferred } = item;
-    const hit = (value: Located | null, text: StaticText, forwarder: FunctionNode | null = null): void => {
-      hits.push({ site, verb, value, text: [...prefix, ...text, ...suffix], inferred, via, forwarder });
+    const hit = (value: Located | null, text: () => StaticText, forwarder: FunctionNode | null = null): void => {
+      hits.push({ site, verb, value, text: () => [...prefix, ...text(), ...suffix], inferred, via, forwarder });
     };
     const forward = (parameter: Parameter, at: number, before: StaticText, after: StaticText): void => {
       const target = parameter.function;
@@ -270,7 +277,8 @@ export function trace(index: Index, sinkOf: (site: Site) => Sink | null): { hits
       const fallback = shape?.type === "AssignmentPattern" ? { module: site.module, scope: parameter.binding.scope, node: shape.right as Node } : undefined;
       const wrapper: Wrapper = { argument: at, verb, inferred, fallback, prefix: [...prefix, ...before], suffix: [...after, ...suffix], via: [(index.names.get(target) ?? "(anonymous)").slice(0, 80), ...via] };
       const known = wrappers.get(target) ?? [];
-      const same = (other: Wrapper) => other.argument === at && other.verb === verb && JSON.stringify([other.prefix, other.suffix]) === JSON.stringify([wrapper.prefix, wrapper.suffix]);
+      const affix = affixOf(wrapper);
+      const same = (other: Wrapper) => other.argument === at && other.verb === verb && affixOf(other) === affix;
       // A function that forwards in endlessly many ways, as mutual recursion does, is cut off.
       if (wrapper.prefix.length + wrapper.suffix.length > MAX_AFFIX) return;
       if (!known.some(same)) {
@@ -282,10 +290,10 @@ export function trace(index: Index, sinkOf: (site: Site) => Sink | null): { hits
       }
       const callers = index.callers.get(target) ?? [];
       if (callers.length === 0 || wrapper.via.length > MAX_DEPTH) {
-        hits.push({ site, verb, value: null, text: [...wrapper.prefix, null, ...wrapper.suffix], inferred, via, forwarder: target });
+        hits.push({ site, verb, value: null, text: () => [...wrapper.prefix, null, ...wrapper.suffix], inferred, via, forwarder: target });
       }
       for (const caller of wrapper.via.length > MAX_DEPTH ? [] : callers) {
-        const key = `${caller.module.file}:${caller.node.start}:${caller.node.end}:${at}:${verb}:${JSON.stringify([wrapper.prefix, wrapper.suffix])}`;
+        const key = `${caller.module.file}:${caller.node.start}:${caller.node.end}:${at}:${verb}:${affix}`;
         if (seen.has(key)) continue;
         seen.add(key);
         if (queue.length >= MAX_ITEMS) {
@@ -302,12 +310,13 @@ export function trace(index: Index, sinkOf: (site: Site) => Sink | null): { hits
       const element = given[spread] as Node & { type: "SpreadElement" };
       const parameter = parameterOf(index, { module: site.module, scope: site.scope, node: element.argument });
       if (parameter?.rest) forward(parameter, parameter.index + argument - spread, [], []);
-      else hit(null, [null]);
+      else hit(null, () => [null]);
       continue;
     }
     const node = given[argument] as Node | undefined;
     if (!node || (node.type === "Identifier" && node.name === "undefined") || (node.type === "UnaryExpression" && node.operator === "void")) {
-      if (item.fallback) hit(item.fallback, textOf(program, item.fallback));
+      const { fallback } = item;
+      if (fallback) hit(fallback, () => textOf(program, fallback));
       continue;
     }
     const at: Located = { module: site.module, scope: site.scope, node };
@@ -322,15 +331,15 @@ export function trace(index: Index, sinkOf: (site: Site) => Sink | null): { hits
       const after = render(parts.slice(only.piece + 1));
       const collection = only.parameter.index === 0 ? index.iterated.get(only.parameter.function) : undefined;
       const list = collection && elements(program, collection);
-      if (list) for (const element of list) hit(element, [...before, ...textOf(program, element), ...after]);
+      if (list) for (const element of list) hit(element, () => [...before, ...textOf(program, element), ...after]);
       else forward(only.parameter, only.parameter.index, before, after);
       continue;
     }
     const loop = node.type === "Identifier" ? site.scope.lookup(node.name) : null;
     const collection = loop && index.iterated.get(loop.declaration);
     const list = collection && elements(program, collection);
-    if (list) for (const element of list) hit(element, textOf(program, element));
-    else hit(at, textOf(program, at));
+    if (list) for (const element of list) hit(element, () => textOf(program, element));
+    else hit(at, () => textOf(program, at));
   }
   return { hits, wrappers, truncated: dropped || position < queue.length };
 }

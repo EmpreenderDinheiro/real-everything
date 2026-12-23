@@ -100,15 +100,30 @@ function branches(program: JsProgram, at: Located): { condition: string | null; 
 }
 
 function evaluate(index: Reader, at: Located, conditional: Conditional[] | null = null, path = "", depth = 0, budget: Budget = { left: MAX_NODES }): Value {
-  const { program } = index;
   if (depth > MAX_DEPTH || --budget.left < 0 || !index.output.take()) return COMPUTED;
-  const found = follow(program, at);
+  const { writes } = index;
+  const trail: { binding: Binding; base: boolean }[] = [];
+  const found = follow(index.program, at, 0, undefined, (binding, base) => trail.push({ binding, base }));
+  // Assigned only on some paths, or taken from an object that may have changed: no single value can be stated.
+  if (trail.some(({ binding, base }) => writes.conditional.has(binding) || (base && (binding.mutated || writes.passed.has(binding))))) return COMPUTED;
+  const result = valueOf(index, found, conditional, path, depth, budget);
+  if (!isPlain(result)) return result;
+  for (const { binding, base } of trail) {
+    if (base) continue;
+    const later = writes.properties.get(binding) ?? [];
+    overwrite(result, later);
+    if (writes.passed.has(binding) || (binding.mutated && later.length === 0)) {
+      doubt(result);
+      result["..."] = COMPUTED;
+    }
+  }
+  return result;
+}
+
+function valueOf(index: Reader, found: Located, conditional: Conditional[] | null, path: string, depth: number, budget: Budget): Value {
+  const { program } = index;
   const { node } = found;
   const next = (child: Node, key: string = path): Value => evaluate(index, { ...found, node: child }, conditional, key, depth + 1, budget);
-  const written = unwrap(at.node);
-  const binding = written.type === "Identifier" ? program.resolve(at.module, at.scope, written.name)?.binding : null;
-  // Assigned only on some paths, so no single value can be stated.
-  if (binding && index.writes.conditional.has(binding)) return COMPUTED;
   switch (node.type) {
     case "Literal":
       return typeof node.value === "string" ? excerpt(node.value.slice(0, 4 * MAX_TEXT), MAX_TEXT) : typeof node.value === "number" || typeof node.value === "boolean" || node.value === null ? node.value : COMPUTED;
@@ -164,14 +179,6 @@ function evaluate(index: Reader, at: Located, conditional: Conditional[] | null 
           continue;
         }
         result[excerpt(key)] = property.kind !== "init" || property.method || isFunctionNode(property.value as Node) ? COMPUTED : next(property.value as Node, path ? `${path}.${key}` : key);
-      }
-      if (binding) {
-        const later = index.writes.properties.get(binding) ?? [];
-        overwrite(result, later);
-        if (binding.mutated && later.length === 0) {
-          doubt(result);
-          result["..."] = COMPUTED;
-        }
       }
       return result;
     }
@@ -285,10 +292,36 @@ interface Instance {
   node: Node;
   /** The function that creates it, null at module level. */
   owner: Node | null;
+  /** The innermost branch, loop or handler it is created in, null when it always is. */
+  branch: Node | null;
+}
+
+/** The part of the enclosing function that has to run for this one to run. */
+function branchOf(node: Node, ancestors: readonly Node[]): Node | null {
+  let child = node;
+  for (let depth = ancestors.length - 1; depth >= 0; depth -= 1) {
+    const parent = ancestors[depth] as Node;
+    if (isFunctionNode(parent)) return null;
+    if ((parent.type === "IfStatement" || parent.type === "ConditionalExpression") && child !== parent.test) return child;
+    if (parent.type === "LogicalExpression" && child === parent.right) return child;
+    if (parent.type === "SwitchCase" || parent.type === "CatchClause" || parent.type === "TryStatement" || /^(?:For|While|DoWhile)/.test(parent.type)) return child;
+    child = parent;
+  }
+  return null;
+}
+
+/** The instances a call may be made on: the last one that certainly exists there, and any made after it on some path. */
+function possible(held: readonly Instance[], use: Node, owner: Node | null): readonly Instance[] {
+  const near = held.filter((instance) => instance.owner === owner);
+  if (held.length < 2 || near.length === 0) return held;
+  const before = near.filter((instance) => instance.node.start < use.start);
+  if (before.length === 0) return near;
+  const certain = before.findLastIndex(({ branch }) => !branch || (branch.start <= use.start && use.end <= branch.end));
+  return before.slice(Math.max(certain, 0));
 }
 
 /** Calls made on whatever a `new` expression was stored in, keyed by the `new` node. */
-function callsOnInstances(index: Reader, created: ReadonlySet<Node>, menus: ReadonlySet<Node>): { calls: Map<Node, Call[]>; additions: Additions } {
+function callsOnInstances(index: Reader, created: ReadonlySet<Node>, menus: ReadonlySet<Node>): { calls: Map<Node, Call[]>; additions: Additions; unlisted: boolean } {
   const { program, output } = index;
   const holders = new Map<Binding | string, Instance[]>();
   const uses: { key: Binding | string; method: string; site: Site; owner: Node | null }[] = [];
@@ -317,7 +350,7 @@ function callsOnInstances(index: Reader, created: ReadonlySet<Node>, menus: Read
           const target = parent.type === "VariableDeclarator" ? parent.id : parent.type === "AssignmentExpression" ? parent.left : null;
           const key = target && keyOf(target as Node);
           if (key) {
-            const instance = { node, owner: owner() };
+            const instance = { node, owner: owner(), branch: branchOf(node, ancestors) };
             const held = holders.get(key);
             if (!held) holders.set(key, [instance]);
             else if (held.length < MAX_CALLS) held.push(instance);
@@ -342,15 +375,15 @@ function callsOnInstances(index: Reader, created: ReadonlySet<Node>, menus: Read
       } else if ((method === "push" || method === "unshift") && typeof key !== "string") add(key, values(), guarded());
     });
   }
+  let unlisted = false;
   for (const { key, value, condition } of appends) {
+    unlisted ||= typeof key !== "string" && key.parameter !== null && !holders.has(key);
     for (const instance of holders.get(key) ?? []) if (menus.has(instance.node)) add(instance.node, [value], condition);
   }
   const calls = new Map<Node, Call[]>();
   for (const { key, method, site, owner } of uses) {
     const held = holders.get(key) ?? [];
-    // One variable, several instances: a call goes to the one made last before it in the same function.
-    const near = held.filter((instance) => instance.owner === owner);
-    const chosen = held.length < 2 ? held : near.length > 0 ? [near.findLast((instance) => instance.node.start < site.node.start) ?? (near[0] as Instance)] : held;
+    const chosen = possible(held, site.node, owner);
     for (const instance of chosen) {
       const list = calls.get(instance.node) ?? [];
       if (list.length >= MAX_CALLS || !output.take()) continue;
@@ -365,7 +398,7 @@ function callsOnInstances(index: Reader, created: ReadonlySet<Node>, menus: Read
       list.push({ method, args: method.startsWith("load") ? args.slice(0, 1) : args, evidence: site.module.at(site.node.start), ...(chosen.length > 1 ? { shared: true as const } : {}) });
     }
   }
-  return { calls, additions };
+  return { calls, additions, unlisted };
 }
 
 /** The package and member a callee stands for, also through `promisify`. */
@@ -516,8 +549,8 @@ export async function analyseSurface(source: AppSource) {
   const { hits } = trace(index, sinks(program));
   for (const hit of hits) {
     const evidence = hit.site.module.at(hit.site.node.start);
-    const text = shown(hit.text);
-    const value = hit.text.every((part) => part === null) ? COMPUTED : text;
+    const parts = hit.text();
+    const value = parts.every((part) => part === null) ? COMPUTED : shown(parts);
     if (hit.verb.startsWith("globalShortcut.")) {
       const list = hit.verb.endsWith("registerAll") && hit.value ? follow(program, hit.value) : null;
       if (list?.node.type === "ArrayExpression") {
@@ -539,7 +572,7 @@ export async function analyseSurface(source: AppSource) {
 
   const instances = new Set<Node>([...windows.map((window) => window.node), ...trays.map((site) => site.node)]);
   const menuInstances = new Set<Node>(menuSites.filter((site) => site.node.type === "NewExpression").map((site) => site.node));
-  const { calls, additions } = callsOnInstances(index, new Set([...instances, ...menuInstances]), menuInstances);
+  const { calls, additions, unlisted } = callsOnInstances(index, new Set([...instances, ...menuInstances]), menuInstances);
   let computed = false;
   const windowList = windows.map(({ type, site }) => {
     const { module, scope, node } = site;
@@ -554,10 +587,18 @@ export async function analyseSurface(source: AppSource) {
 
   if (windows.length > 0 || findings.length > 0) limitations.add("Preferences that are not set use the defaults of the application's Electron version.");
 
+  if (unlisted && menuSites.length > 0) limitations.add("Items that a function appends to a menu passed to it are not listed.");
+  // The first use of each menu says what kind it is.
+  const menuKinds = new Map<Node, string>();
+  for (const use of menuUses) {
+    const built = builtBy(index, use.at);
+    if (!menuKinds.has(built)) menuKinds.set(built, use.kind);
+  }
+
   const menus = menuSites.map((site) => {
     const { module, scope, node } = site;
     const [template] = node.arguments;
-    const kind = menuUses.find((use) => builtBy(index, use.at) === node)?.kind ?? "template";
+    const kind = menuKinds.get(node) ?? "template";
     const source = node.type === "NewExpression" && menuInstances.has(node) ? node : template && template.type !== "SpreadElement" ? (template as Node) : null;
     const items = source ? menuItems(index, additions, { module, scope, node: source }, null) : [];
     return { kind, evidence: module.at(node.start), items };

@@ -1,10 +1,11 @@
 /**
  * Reading values out of parsed code without running it: aliases, object members, file paths and platform tests.
  */
+import { createHash } from "node:crypto";
 import path from "node:path";
 import { type JsProgram, type Module, type StaticText, objectProperty, propertyName, showText } from "../js/program.ts";
 import type { Node } from "../js/parse.ts";
-import type { Scope } from "../js/scope.ts";
+import type { Binding, Scope } from "../js/scope.ts";
 import { excerpt } from "../core/redact.ts";
 
 /** An expression together with where its names are looked up. */
@@ -33,20 +34,24 @@ export function unwrap(node: Node): Node {
   return node;
 }
 
+/** Told of each binding passed through; `base` when a member of its object is what is wanted. */
+export type Trail = (binding: Binding, base: boolean) => void;
+
 /** Follows names and object members to the expression they stand for; stops where that is no longer certain. */
-export function follow(program: JsProgram, at: Located, hops = 0, budget: Budget = budgetOf()): Located {
+export function follow(program: JsProgram, at: Located, hops = 0, budget: Budget = budgetOf(), trail?: Trail, base = false): Located {
   const node = unwrap(at.node);
   const here = { ...at, node };
   if (spent(budget, hops)) return here;
   if (node.type === "Identifier") {
     const resolved = program.resolve(at.module, at.scope, node.name);
+    if (resolved) trail?.(resolved.binding, base);
     const value = resolved?.binding.value;
     if (!resolved || !value || value === node) return here;
-    let current = follow(program, { module: resolved.module, scope: resolved.binding.valueScope, node: value }, hops + 1, budget);
+    let current = follow(program, { module: resolved.module, scope: resolved.binding.valueScope, node: value }, hops + 1, budget, trail, base || resolved.binding.path.length > 0);
     for (const key of resolved.binding.path) {
       const property = current.node.type === "ObjectExpression" ? objectProperty(current.node, key) : null;
       if (!property) return here;
-      current = follow(program, { ...current, node: property }, hops + 1, budget);
+      current = follow(program, { ...current, node: property }, hops + 1, budget, trail, base);
     }
     return current;
   }
@@ -54,14 +59,18 @@ export function follow(program: JsProgram, at: Located, hops = 0, budget: Budget
     const key = propertyName(node);
     if (key === null) return here;
     // Something assigns to this object's properties, so the written value may not be the current one.
-    if (node.object.type === "Identifier" && program.resolve(at.module, at.scope, node.object.name)?.binding.mutated) return here;
-    const object = follow(program, { ...at, node: node.object }, hops + 1, budget);
+    const holder = node.object.type === "Identifier" ? program.resolve(at.module, at.scope, node.object.name)?.binding : null;
+    if (holder?.mutated) {
+      trail?.(holder, true);
+      return here;
+    }
+    const object = follow(program, { ...at, node: node.object }, hops + 1, budget, trail, true);
     const property = object.node.type === "ObjectExpression" ? objectProperty(object.node, key) : null;
-    return property ? follow(program, { ...object, node: property }, hops + 1, budget) : here;
+    return property ? follow(program, { ...object, node: property }, hops + 1, budget, trail, base) : here;
   }
   if (node.type === "CallExpression" && node.callee.type === "MemberExpression" && node.callee.object.type === "Identifier" && node.callee.object.name === "Object" && propertyName(node.callee) === "freeze") {
     const [first] = node.arguments;
-    if (first && first.type !== "SpreadElement") return follow(program, { ...at, node: first }, hops + 1, budget);
+    if (first && first.type !== "SpreadElement") return follow(program, { ...at, node: first }, hops + 1, budget, trail, base);
   }
   return here;
 }
@@ -97,9 +106,17 @@ export function marked(parts: StaticText): string {
   return showText(parts.filter((part, index) => part !== null || parts[index - 1] !== null));
 }
 
+/** What a name is compared by. Long ones are hashed, so thousands of them are not all held in memory. */
+export function nameKey(text: string): string {
+  return text.length <= 200 ? text : `${text.length}:${createHash("sha256").update(text, "utf16le").digest("base64")}`;
+}
+
 /** Text for output: redacted and shortened. */
 export function shown(parts: StaticText, max = 120): string {
-  return excerpt(marked(parts), max);
+  const text = marked(parts);
+  const short = excerpt(text, max);
+  // A slice keeps the whole of a long text alive, so it is copied.
+  return text.length > 4 * max ? Buffer.from(short, "utf16le").toString("utf16le") : short;
 }
 
 export function constantOf(program: JsProgram, at: Located): string | null {

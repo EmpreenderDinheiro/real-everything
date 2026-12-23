@@ -3,7 +3,7 @@
  * receive a value on some paths.
  */
 import { type JsProgram, propertyName } from "../js/program.ts";
-import type { Node } from "../js/parse.ts";
+import { type Node, childrenOf } from "../js/parse.ts";
 import { type Binding, isFunctionNode, walk } from "../js/scope.ts";
 import { COMPUTED, type Located, conditionOf } from "./values.ts";
 
@@ -19,12 +19,46 @@ export interface Writes {
   properties: Map<Binding, Write[]>;
   /** Variables assigned only on some paths, with what that takes. */
   conditional: Map<Binding, string>;
+  /** Variables handed to a function, which may write to the object. */
+  passed: Set<Binding>;
   /** Assignments to `x.webPreferences` or below it, whatever `x` is. */
   preferences: (Write & { at: Located })[];
 }
 
 /** Deeply nested code would otherwise make this quadratic. */
 const MAX_CLIMB = 64;
+const MAX_WRITES = 256;
+const WINDOWS = /^(?:BrowserWindow|BaseWindow|WebContentsView|BrowserView)$/;
+
+/** One test decides many writes, so what it says is remembered. */
+const conditions = new WeakMap<Node, [string?, string?]>();
+function testCondition(program: JsProgram, at: Located, negate: boolean): string {
+  let known = conditions.get(at.node);
+  if (!known) conditions.set(at.node, (known = []));
+  return (known[negate ? 1 : 0] ??= conditionOf(program, at, negate));
+}
+
+/** `helper = (fn) => () => … fn() …`, which runs what it is given once, when first needed. */
+function isLazyHelper(program: JsProgram, at: Located, call: Node): boolean {
+  if (call.type !== "CallExpression" || call.callee.type !== "Identifier") return false;
+  const helper = program.functionOf(at.module, at.scope, call.callee)?.node;
+  const given = helper?.params[0];
+  if (!helper || given?.type !== "Identifier") return false;
+  const returned = helper.body.type === "BlockStatement" ? helper.body.body.find((statement) => statement.type === "ReturnStatement")?.argument : helper.body;
+  if (!returned || !isFunctionNode(returned as Node)) return false;
+  const pending: Node[] = [returned as Node];
+  for (let seen = 0; pending.length > 0 && seen < 500; seen += 1) {
+    const current = pending.pop() as Node;
+    if (current.type === "CallExpression") {
+      let callee = current.callee as Node;
+      if (callee.type === "SequenceExpression") callee = callee.expressions.at(-1) as Node;
+      if (callee.type === "MemberExpression") callee = callee.object as Node;
+      if (callee.type === "Identifier" && callee.name === given.name) return true;
+    }
+    pending.push(...childrenOf(current));
+  }
+  return false;
+}
 
 /** What it takes to reach a node, climbing to `top`. Crossing a function counts only when `top` lies outside it. */
 export function reachCondition(program: JsProgram, at: Located, ancestors: readonly Node[], top: Node | null): string | null {
@@ -34,16 +68,16 @@ export function reachCondition(program: JsProgram, at: Located, ancestors: reado
     const parent = ancestors[depth] as Node;
     if (parent === top) break;
     if (parent.type === "IfStatement" || parent.type === "ConditionalExpression") {
-      if (child !== parent.test) found.push(conditionOf(program, { ...at, node: parent.test }, child === parent.alternate));
+      if (child !== parent.test) found.push(testCondition(program, { ...at, node: parent.test }, child === parent.alternate));
     } else if (parent.type === "LogicalExpression") {
-      if (child === parent.right) found.push(parent.operator === "&&" ? conditionOf(program, { ...at, node: parent.left }) : COMPUTED);
+      if (child === parent.right) found.push(parent.operator === "&&" ? testCondition(program, { ...at, node: parent.left }, false) : COMPUTED);
     } else if (parent.type === "SwitchCase" || parent.type === "CatchClause" || parent.type === "TryStatement" || /^(?:For|While|DoWhile)/.test(parent.type)) {
       found.push(COMPUTED);
     } else if (isFunctionNode(parent)) {
       if (top === null) break;
-      // `var init = helper(() => { x = … })` is how bundlers write lazy module initialisers, not a choice.
-      const lazy = ancestors[depth - 1]?.type === "CallExpression" && ancestors[depth - 2]?.type === "VariableDeclarator";
-      if (!lazy) found.push(COMPUTED);
+      // Bundlers write lazy module initialisers as `helper(() => { x = … })`, or with the function in an object.
+      const call = ancestors[depth - 1]?.type === "Property" ? ancestors[depth - 3] : ancestors[depth - 1];
+      if (!call || !isLazyHelper(program, at, call)) found.push(COMPUTED);
     }
     child = parent;
   }
@@ -51,7 +85,7 @@ export function reachCondition(program: JsProgram, at: Located, ancestors: reado
 }
 
 export function indexWrites(program: JsProgram): Writes {
-  const writes: Writes = { properties: new Map(), conditional: new Map(), preferences: [] };
+  const writes: Writes = { properties: new Map(), conditional: new Map(), passed: new Set(), preferences: [] };
   for (const module of program.modules.values()) {
     walk(module.ast, module.scopes, (node, scope, ancestors) => {
       const here = { module, scope, node };
@@ -63,20 +97,43 @@ export function indexWrites(program: JsProgram): Writes {
           base = base.object as Node;
         }
         if (path.length === 0) return;
+        // The limit is checked first: working out a condition is the expensive part.
+        const targets = (base.type === "Identifier" ? heldBy(base.name) : []).filter((binding) => (writes.properties.get(binding)?.length ?? 0) < MAX_WRITES);
+        const preference = path.includes("webPreferences");
+        if (targets.length === 0 && !preference) return;
         const write: Write = { path, value: value && { module, scope, node: value }, condition: reachCondition(program, here, ancestors, null) };
-        // A write through `const q = p` is also a write to p.
-        const pending = base.type === "Identifier" ? [program.resolve(module, scope, base.name)] : [];
+        for (const binding of targets) {
+          const list = writes.properties.get(binding);
+          if (list) list.push(write);
+          else writes.properties.set(binding, [write]);
+        }
+        if (preference) writes.preferences.push({ ...write, at: here });
+      };
+      /** A name's binding and those it may share an object with: a write through `const q = p` is also a write to p. */
+      const heldBy = (name: string): Binding[] => {
+        const pending = [program.resolve(module, scope, name)];
         const seen = new Set<Binding>();
         for (let found = pending.pop(); found !== undefined && seen.size < 8; found = pending.pop()) {
           if (!found || seen.has(found.binding)) continue;
           seen.add(found.binding);
-          const list = writes.properties.get(found.binding);
-          if (!list) writes.properties.set(found.binding, [write]);
-          else if (list.length < 256) list.push(write);
-          for (const alias of found.binding.aliases.slice(0, 8)) pending.push(program.resolve(found.module, alias.scope, alias.name));
+          for (const held of found.binding.aliases.slice(0, 8)) {
+            for (const other of [...held.names].slice(0, 8)) pending.push(program.resolve(found.module, held.scope, other));
+          }
         }
-        if (path.includes("webPreferences")) writes.preferences.push({ ...write, at: here });
+        return [...seen];
       };
+      const pass = (argument: Node, nested: boolean): void => {
+        if (argument.type === "Identifier") for (const binding of heldBy(argument.name)) writes.passed.add(binding);
+        else if (argument.type === "MemberExpression" && argument.object.type === "Identifier" && propertyName(argument) === "webPreferences") pass(argument.object as Node, false);
+        else if (nested && argument.type === "ObjectExpression") for (const item of argument.properties) item.type === "Property" && pass(item.value as Node, false);
+        else if (nested && argument.type === "ArrayExpression") for (const item of argument.elements) item && pass(item as Node, false);
+      };
+      if (node.type === "CallExpression" || node.type === "NewExpression") {
+        const builtin = node.callee.type === "MemberExpression" && node.callee.object.type === "Identifier" && node.callee.object.name === "Object";
+        if (!builtin && node.arguments.length > 0 && !WINDOWS.test(program.electronMember(module, scope, node.callee as Node) ?? "")) {
+          for (const argument of node.arguments.slice(0, 10)) pass(argument as Node, true);
+        }
+      }
       const onVariable = (name: string): void => {
         const binding = scope.lookup(name);
         if (!binding || writes.conditional.has(binding)) return;

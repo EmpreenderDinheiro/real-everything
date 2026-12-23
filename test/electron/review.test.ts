@@ -108,13 +108,13 @@ Menu.buildFromTemplate([...(mac && beta ? [{ label: "a" }] : [{ label: "b" }])])
 
 test("keeps apart channels that look alike once redacted", async () => {
   const code = `const { ipcMain, ipcRenderer } = require("electron");
-ipcMain.on("token:refresh-all", f); ipcRenderer.send("token:invalidate-all");
+ipcMain.on("token:open-all", f); ipcRenderer.send("token:close-all");
 ipcMain.on("secret=abcdef123456", f); ipcRenderer.send("secret=ghijkl789012");`;
   const { data } = await analyseIpc(app(code));
   assert.equal(data.channels.length, 4);
   assert.equal(data.orphans.length, 4);
-  assert.ok(data.channels.some((channel) => channel.channel === "token:refresh-all"));
-  assert.equal(redact("token:refresh-all"), "token:refresh-all");
+  assert.ok(data.channels.some((channel) => channel.channel === "token:open-all"));
+  assert.equal(redact("token:open-all"), "token:open-all");
   assert.equal(redact("token:abcd1234efgh5678"), "token:[redacted]");
   assert.equal(redact("password=correcthorse"), "password=[redacted]");
 });

@@ -106,3 +106,21 @@ test("redaction finds secrets inside longer runs", () => {
   for (const unit of ["://", "://a:", "eyJ-", "-eyJaaaaaaaa", ".eyJaaaaaaaa", "sk-", "-xoxb-"]) redact(unit.repeat(Math.ceil(1_000_000 / unit.length)));
   assert.ok(performance.now() - started < 3000);
 });
+
+test("prefixed keys and passwords are redacted whatever they are made of", () => {
+  const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+  let state = 7;
+  const random = (length: number, letters = alphabet): string => Array.from({ length }, () => letters[(state = (state * 48271) % 2147483647) % letters.length]).join("");
+  for (const [prefix, length, letters] of [["sk_live_", 24], ["rk_live_", 24], ["sk_test_", 24], ["sk-", 20], ["sk_", 16], ["sk-", 24, `${alphabet}-_`]] as const) {
+    let leaks = 0;
+    for (let index = 0; index < 5000; index += 1) if (redact(prefix + random(length, letters)) !== "[redacted]") leaks += 1;
+    assert.ok(leaks <= 5, `${prefix}${length}: ${leaks} of 5000`);
+  }
+  for (const [length, letters, allowed] of [[16, alphabet, 150], [24, alphabet, 25], [32, alphabet, 5], [32, `${alphabet}-_`, 25]] as const) {
+    let leaks = 0;
+    for (let index = 0; index < 5000; index += 1) if (redact(`token:${random(length, letters)}`) !== "token:[redacted]") leaks += 1;
+    assert.ok(leaks <= allowed, `token: with ${length}: ${leaks} of 5000`);
+  }
+  for (const text of ['password: "Correct(Horse1234"', '{"token":"include-9f8e7d6c5b4a"}', 'credentials:"same-origin-9f8e7d"', "token:`9f8e7d6c5b4a`", "token:9f8e7d6c5b4a", "password = correcthorse"]) assert.match(redact(text), /redacted/, text);
+  for (const text of ["token:refresh-all", "password:validate-now", "token:refreshAllUserTokens", "https://localhost:8443?mail=me@x.com", 'credentials: "same-origin"']) assert.equal(redact(text), text);
+});
