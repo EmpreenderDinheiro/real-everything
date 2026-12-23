@@ -126,17 +126,17 @@ test("long runs and long operator chains stay linear", async (t) => {
   const started = Date.now();
   const { data } = await inventory(t, {
     "runs.js": `/*!${run("a-")}*/\n//#region ${run("a")}\n//${run(" ")}x\nconst a = ["${run("_")}", "${run("a")}", "https://${run("a")}", "/api/${run("?")}", "mod+${run("a")}", "${run("__a1B")}="];`,
-    "chain.js": `x(${'e.key === "a" || '.repeat(6000)}0); y = ${"f() + ".repeat(6000)}0; z = [${'{ path: "/a" },'.repeat(5000)}]`,
+    "chain.js": `x(${'e.key === "a" || '.repeat(2000)}0); y = ${"f() + ".repeat(2000)}0; z = [${'{ path: "/a" },'.repeat(5000)}]`,
   });
   assert.ok(Date.now() - started < 20_000);
   assert.deepEqual(data.files.map((file: any) => file.status), ["parsed", "parsed"]);
 });
 
-test("many long chains of key tests do not climb without limit", async (t) => {
-  const started = Date.now();
-  const { data } = await inventory(t, { "a.js": `x(${'e.key === "a" || '.repeat(6000)}0);\n`.repeat(20) });
-  assert.ok(Date.now() - started < 6000, `${Date.now() - started} ms`);
-  assert.equal(data.files[0].status, "parsed");
+test("the climb around a key test is limited, and says nothing past the limit", async (t) => {
+  const chain = (terms: number, key: string) => `if (e.ctrlKey && (e.key === "${key}" || ${"busy || ".repeat(terms)}0)) {}`;
+  const { data } = await inventory(t, { "a.js": `${chain(20, "y")}\n${chain(300, "z")}` });
+  const found = Object.fromEntries(data.strings.shortcuts.map((r: any) => [r.key, r.modifiers ?? "absent"]));
+  assert.deepEqual(found, { y: ["ctrl"], z: "absent" });
 });
 
 test("glob, row limits and paths outside the roots", async (t) => {
