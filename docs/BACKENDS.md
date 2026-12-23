@@ -13,7 +13,7 @@ Real-Everything does not decompile native code. It asks an external tool that do
 
 ## Connect a tool that speaks MCP
 
-Write a configuration file and point the `REV_BACKENDS` environment variable at it:
+Write a configuration file and point the `REV_BACKENDS` environment variable at its absolute path:
 
 ```json
 {
@@ -21,7 +21,7 @@ Write a configuration file and point the `REV_BACKENDS` environment variable at 
     {
       "id": "my-decompiler",
       "kind": "mcp-stdio",
-      "command": "path/to/server",
+      "command": "C:/path/to/server.exe",
       "args": ["--stdio"],
       "timeoutMs": 300000,
       "capabilities": {
@@ -34,7 +34,20 @@ Write a configuration file and point the `REV_BACKENDS` environment variable at 
 ```
 
 Use the tool and argument names of your server; the ones above are examples. `{file}`, `{address}` and `{name}` are
-filled in per question, and an argument whose value was not given is left out. Then:
+filled in per question, and an argument whose value was not given is left out. Every capability needs `{file}` in its
+arguments, and a question with an address or name that no argument takes is refused.
+
+`command` must be an absolute path, so that a program in the folder being analysed is never picked up by name. The
+program starts in the folder of the configuration file, so relative paths in `args` are read from there. When the
+question is over, or `timeoutMs` passes, the program and everything it started are stopped. At most two run at a time.
+
+On Windows this is a hard stop, so a server cannot save anything on the way out, and it adds a second or two to every
+question. It cannot find what a wrapper started once the wrapper itself has ended: let the wrapper wait for the server.
+
+The values are put in as they are. `{name}` inside a longer script or command-line argument is not escaped, and a name
+can come from the analysed program: pass it as an argument of its own.
+
+Then:
 
 ```sh
 rev native backends --probe

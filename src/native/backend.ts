@@ -1,9 +1,11 @@
 import { readFile } from "node:fs/promises";
+import path from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { z } from "zod";
+import { redact } from "../core/redact.ts";
 import { RevError, errorMessage } from "../core/types.ts";
 import { VERSION } from "../core/version.ts";
+import { programTransport } from "./transport.ts";
 
 /**
  * Decompilers stay outside this project. A back end answers a few plain questions about one binary, and anything that
@@ -22,77 +24,156 @@ export interface NativeQuery {
 export interface NativeBackend {
   readonly id: string;
   readonly capabilities: readonly Capability[];
-  /** Starts the back end and returns what it offers, to check the configuration. */
-  probe(): Promise<{ tools: string[] }>;
-  query(capability: Capability, query: NativeQuery): Promise<string>;
+  /** Starts the back end and returns what it offers, to check the configuration. `complete` is false when cut short. */
+  probe(): Promise<{ tools: string[]; complete: boolean }>;
+  query(capability: Capability, query: NativeQuery): Promise<Answer>;
+}
+
+export interface Answer {
+  text: string;
+  /** What the back end sent that is not in the text. */
+  limitations: string[];
 }
 
 const argument = z.union([z.string(), z.number(), z.boolean()]);
 const toolCall = z.strictObject({ tool: z.string().min(1), arguments: z.record(z.string(), argument).default({}) });
 
-const configSchema = z.strictObject({
-  backends: z.array(
-    z.strictObject({
-      id: z.string().regex(/^[a-z0-9][a-z0-9-]*$/),
-      kind: z.literal("mcp-stdio"),
-      command: z.string().min(1),
-      args: z.array(z.string()).default([]),
-      env: z.record(z.string(), z.string()).optional(),
-      timeoutMs: z.int().min(1000).max(3_600_000).default(120_000),
-      capabilities: z.partialRecord(z.enum(CAPABILITIES), toolCall),
-    }),
+/** A bare or relative name is looked up from the current directory, which may be the folder under analysis. */
+const absoluteProgram = (command: string): boolean => path.isAbsolute(command) && (process.platform !== "win32" || /^(?:[a-z]:|[\\/]{2})/i.test(command));
+
+const backendSchema = z.strictObject({
+  id: z.string().regex(/^[a-z0-9][a-z0-9-]*$/),
+  kind: z.literal("mcp-stdio"),
+  command: z.string().refine(absoluteProgram, "must be an absolute path"),
+  args: z.array(z.string()).default([]),
+  env: z.record(z.string(), z.string()).optional(),
+  timeoutMs: z.int().min(1000).max(3_600_000).default(120_000),
+  capabilities: z.partialRecord(
+    z.enum(CAPABILITIES),
+    toolCall.refine((call) => Object.values(call.arguments).some((value) => typeof value === "string" && value.includes("{file}")), "no argument holds {file}, so the back end would not know which file is meant"),
   ),
 });
-export type McpBackendConfig = z.output<typeof configSchema>["backends"][number];
+const configSchema = z.strictObject({
+  backends: z.array(backendSchema).refine((list) => new Set(list.map((item) => item.id)).size === list.length, "back end ids must be different"),
+});
+export type McpBackendConfig = z.output<typeof backendSchema>;
 
 const MAX_ANSWER = 4 * 1024 * 1024;
+const MAX_TOOL_PAGES = 20;
+const MAX_RUNNING = 2;
 
-/** `{file}`, `{address}` and `{name}` are replaced whole or inside a longer text; an argument whose value is missing is left out. */
+let running = 0;
+const waiting: (() => void)[] = [];
+
+/** Decompilers are heavy, so only a few run at once; the others wait their turn. */
+async function inTurn<T>(run: () => Promise<T>): Promise<T> {
+  if (running < MAX_RUNNING) running += 1;
+  else await new Promise<void>((start) => waiting.push(start));
+  try {
+    return await run();
+  } finally {
+    const next = waiting.shift();
+    if (next) next();
+    else running -= 1;
+  }
+}
+
+/**
+ * `{file}`, `{address}` and `{name}` are replaced whole or inside a longer text; an argument whose value is missing is
+ * left out. A value that no argument takes is refused, because the answer would be about something else.
+ */
 function fill(template: z.output<typeof toolCall>["arguments"], query: NativeQuery): Record<string, unknown> {
   const values = new Map<string, string | undefined>([["file", query.file], ["address", query.address], ["name", query.name]]);
   const result: Record<string, unknown> = {};
+  const used = new Set<string>();
   for (const [key, value] of Object.entries(template)) {
     if (typeof value !== "string") {
       result[key] = value;
       continue;
     }
+    const names: string[] = [];
     let missing = false;
     const text = value.replace(/\{(file|address|name)\}/g, (_, name: string) => {
       const found = values.get(name);
+      names.push(name);
       if (found === undefined) missing = true;
       return found ?? "";
     });
-    if (!missing) result[key] = text;
+    if (missing) continue;
+    result[key] = text;
+    for (const name of names) used.add(name);
   }
+  const ignored = [...values].filter(([name, value]) => value !== undefined && !used.has(name)).map(([name]) => name);
+  if (ignored.length > 0) throw new RevError("unsupported", `The back end's arguments for this question do not take: ${ignored.join(", ")}. Leave it out, or give what belongs with it.`);
   return result;
 }
 
-export function mcpBackend(config: McpBackendConfig): NativeBackend {
-  const connected = async <T>(use: (client: Client) => Promise<T>): Promise<T> => {
-    const client = new Client({ name: "real-everything", version: VERSION });
-    try {
-      await client.connect(new StdioClientTransport({ command: config.command, args: config.args, stderr: "ignore", ...(config.env ? { env: config.env } : {}) }), { timeout: config.timeoutMs });
-      return await use(client);
-    } catch (error) {
-      if (error instanceof RevError) throw error;
-      throw new RevError("backend_failed", `Back end ${config.id} failed: ${errorMessage(error)}`);
-    } finally {
-      await client.close().catch(() => {});
-    }
-  };
+interface Part {
+  type: string;
+  text?: unknown;
+  resource?: { text?: unknown };
+}
+
+function read(content: unknown, structured: unknown): Answer {
+  const texts: string[] = [];
+  const hidden = new Set<string>();
+  for (const part of (Array.isArray(content) ? content : []) as Part[]) {
+    const text = part.type === "text" ? part.text : part.type === "resource" ? part.resource?.text : undefined;
+    if (typeof text === "string") texts.push(text);
+    else hidden.add(part.type);
+  }
+  // Servers that send both put the same data in the text.
+  if (texts.length === 0 && structured !== undefined) texts.push(JSON.stringify(structured));
+  const limitations = hidden.size > 0 ? [`The back end also sent content that cannot be shown here: ${[...hidden].join(", ")}.`] : [];
+  if (texts.length === 0) limitations.push("The back end sent no text.");
+  return { text: texts.join("\n"), limitations };
+}
+
+/** `cwd` is where the program starts: the folder of the configuration file, never the folder being analysed. */
+export function mcpBackend(config: McpBackendConfig, cwd: string): NativeBackend {
+  const connected = <T>(use: (client: Client) => Promise<T>): Promise<T> =>
+    inTurn(async () => {
+      const client = new Client({ name: "real-everything", version: VERSION });
+      const transport = programTransport({ command: config.command, args: config.args, cwd, env: config.env });
+      try {
+        await client.connect(transport, { timeout: config.timeoutMs });
+        return await use(client);
+      } catch (error) {
+        if (error instanceof RevError) throw error;
+        throw new RevError("backend_failed", `Back end ${config.id} failed: ${errorMessage(error)}`);
+      } finally {
+        await client.close().catch(() => {});
+        // The client forgets a transport whose program ended, but that program may have left others running.
+        await transport.close().catch(() => {});
+      }
+    });
   return {
     id: config.id,
     capabilities: Object.keys(config.capabilities) as Capability[],
-    probe: () => connected(async (client) => ({ tools: (await client.listTools()).tools.map((tool) => tool.name) })),
+    probe: () =>
+      connected(async (client) => {
+        const tools: string[] = [];
+        let cursor: string | undefined;
+        for (let page = 0; page < MAX_TOOL_PAGES; page += 1) {
+          const result = await client.listTools(cursor === undefined ? {} : { cursor }, { timeout: config.timeoutMs });
+          for (const tool of result.tools) tools.push(tool.name);
+          cursor = result.nextCursor;
+          if (cursor === undefined) break;
+        }
+        return { tools, complete: cursor === undefined };
+      }),
     query: async (capability, query) => {
       const call = config.capabilities[capability];
       if (!call) throw new RevError("unsupported", `Back end ${config.id} is not configured for ${capability}.`);
+      // Checked before the program starts, so a refused question costs nothing.
+      const args = fill(call.arguments, query);
       return connected(async (client) => {
-        const result = await client.callTool({ name: call.tool, arguments: fill(call.arguments, query) }, undefined, { timeout: config.timeoutMs });
-        const text = (Array.isArray(result.content) ? result.content : []).flatMap((part: { type: string; text?: unknown }) => (part.type === "text" && typeof part.text === "string" ? [part.text] : [])).join("\n");
-        if (result.isError) throw new RevError("backend_failed", `Back end ${config.id} reported an error: ${text.slice(0, 500)}`);
-        if (text.length > MAX_ANSWER) throw new RevError("too_large", `Back end ${config.id} answered with more than ${MAX_ANSWER} characters.`);
-        return text;
+        const result = await client.callTool({ name: call.tool, arguments: args }, undefined, { timeout: config.timeoutMs });
+        const answer = read(result.content, result.structuredContent);
+        // Redacted before cutting, or half a key would pass as ordinary text.
+        if (result.isError) throw new RevError("backend_failed", `Back end ${config.id} reported an error: ${redact(answer.text).slice(0, 500)}`);
+        if (answer.text.length > MAX_ANSWER) throw new RevError("too_large", `Back end ${config.id} answered with more than ${MAX_ANSWER} characters.`);
+        return answer;
       });
     },
   };
@@ -104,6 +185,7 @@ export function mcpBackend(config: McpBackendConfig): NativeBackend {
  */
 export async function loadBackends(file: string | undefined): Promise<NativeBackend[]> {
   if (!file) return [];
+  if (!path.isAbsolute(file)) throw new RevError("bad_config", `The back end configuration must be given as an absolute path: ${file}`);
   let parsed: unknown;
   try {
     parsed = JSON.parse(await readFile(file, "utf8"));
@@ -112,5 +194,5 @@ export async function loadBackends(file: string | undefined): Promise<NativeBack
   }
   const result = configSchema.safeParse(parsed);
   if (!result.success) throw new RevError("bad_config", `${file}: ${z.prettifyError(result.error)}`);
-  return result.data.backends.map(mcpBackend);
+  return result.data.backends.map((config) => mcpBackend(config, path.dirname(file)));
 }

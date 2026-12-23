@@ -45,12 +45,12 @@ export const ledgerSchema = z.strictObject({
     name: z.string().min(1),
     version: z.string().min(1),
     platform: z.string().optional(),
-    artifacts: z.array(z.strictObject({ file: z.string().min(1), bytes: z.int().nonnegative().optional(), sha256: z.string().regex(/^[0-9a-f]{64}$/).optional() })).default([]),
+    artifacts: z.array(z.strictObject({ file: z.string().min(1), bytes: z.int().nonnegative().optional(), sha256: z.string().regex(/^[0-9a-f]{64}$/).optional() })).max(200).default([]),
   }),
   createdAt: z.iso.datetime({ offset: true }).optional(),
   method: z.string().max(2000).optional().describe("How the ledger was made and what was off limits"),
-  areas: z.array(z.strictObject({ id, name: z.string().min(1).max(80), summary: z.string().max(1500).optional() })),
-  features: z.array(featureSchema),
+  areas: z.array(z.strictObject({ id, name: z.string().min(1).max(80), summary: z.string().max(1500).optional() })).max(500),
+  features: z.array(featureSchema).max(20_000),
   unknowns: z.array(z.strictObject({ question: line, howToSettle: line.optional() })).default([]),
 });
 

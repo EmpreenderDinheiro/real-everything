@@ -19,10 +19,10 @@ export interface ParityReport {
   reference: { name: string; version: string; features: number };
   target: { name: string; version: string; features: number };
   totals: Record<ParityState, number>;
-  /** Share of reference features that are covered, from 0 to 100, one decimal. */
-  coverage: number;
-  byArea: { area: string; name: string; total: number; covered: number; coverage: number }[];
-  byPriority: { priority: string; total: number; covered: number; coverage: number }[];
+  /** Share of reference features that are covered, from 0 to 100, one decimal, rounded down; null when there are none. */
+  coverage: number | null;
+  byArea: { area: string; name: string; total: number; covered: number; coverage: number | null }[];
+  byPriority: { priority: string; total: number; covered: number; coverage: number | null }[];
   rows: ParityRow[];
   /** In the target but matching nothing in the reference. */
   extra: { id: string; title: string }[];
@@ -40,8 +40,9 @@ function similarity(a: Set<string>, b: Set<string>): number {
   return shared === 0 ? 0 : (2 * shared) / (a.size + b.size);
 }
 
-function percent(part: number, total: number): number {
-  return total === 0 ? 100 : Math.round((part / total) * 1000) / 10;
+/** Rounded down, so 100 means everything. */
+function percent(part: number, total: number): number | null {
+  return total === 0 ? null : Math.floor((part * 1000) / total) / 10;
 }
 
 /** A claim counts as covered only when it comes with evidence. */
@@ -55,7 +56,11 @@ function stateOf(claims: readonly Feature[]): ParityState {
   return (["covered", "partial", "unproven", "planned"] as const).find((state) => states.includes(state)) ?? "missing";
 }
 
-export function compareLedgers(reference: Ledger, target: Ledger): ParityReport {
+/** A word in more titles than this does not pick candidates: comparing every pair would be quadratic. */
+const MAX_TITLES_PER_WORD = 100;
+const MAX_COMPARISONS = 500_000;
+
+export function compareLedgers(reference: Ledger, target: Ledger, limitations: string[] = []): ParityReport {
   const problems: string[] = [];
   // What the reference itself lacks or only plans is not something to match.
   const expected = reference.features.filter((feature) => feature.status !== "absent" && feature.status !== "planned");
@@ -65,19 +70,46 @@ export function compareLedgers(reference: Ledger, target: Ledger): ParityReport 
   for (const feature of target.features) {
     for (const id of feature.matches) if (!known.has(id)) problems.push(`${feature.id} matches an unknown reference feature: ${id}`);
     const ids = feature.matches.length > 0 ? feature.matches.filter((id) => known.has(id)) : known.has(feature.id) ? [feature.id] : [];
-    for (const id of new Set(ids)) claims.set(id, [...(claims.get(id) ?? []), feature]);
+    for (const id of new Set(ids)) {
+      const list = claims.get(id);
+      if (list) list.push(feature);
+      else claims.set(id, [feature]);
+    }
     if (ids.length > 0) linked.add(feature.id);
   }
   const loose = target.features.filter((feature) => !linked.has(feature.id)).map((feature) => ({ feature, words: words(feature) }));
+  const index = new Map<string, number[]>();
+  for (const [position, item] of loose.entries()) {
+    for (const word of item.words) {
+      const list = index.get(word);
+      if (list) list.push(position);
+      else index.set(word, [position]);
+    }
+  }
+  let skipped = false;
+  let comparisons = 0;
+  const suggest = (own: Set<string>): string[] => {
+    if (comparisons >= MAX_COMPARISONS) return [];
+    const candidates = new Set<number>();
+    for (const word of own) {
+      const list = index.get(word) ?? [];
+      if (list.length > MAX_TITLES_PER_WORD) skipped = true;
+      else for (const position of list) candidates.add(position);
+    }
+    comparisons += candidates.size;
+    const scored = [...candidates].sort((a, b) => a - b).map((position) => ({ id: loose[position]!.feature.id, score: similarity(own, loose[position]!.words) }));
+    return scored.filter((item) => item.score >= 0.5).sort((a, b) => b.score - a.score).slice(0, 3).map((item) => item.id);
+  };
   const rows = expected.map((feature): ParityRow => {
     const by = claims.get(feature.id) ?? [];
-    const own = words(feature);
-    const suggestions = by.length > 0 ? [] : loose.map((item) => ({ id: item.feature.id, score: similarity(own, item.words) })).filter((item) => item.score >= 0.5).sort((a, b) => b.score - a.score).slice(0, 3).map((item) => item.id);
+    const suggestions = by.length > 0 ? [] : suggest(words(feature));
     return { id: feature.id, area: feature.area, title: feature.title, priority: feature.priority ?? null, confidence: feature.confidence, state: stateOf(by), by: by.map((item) => item.id), suggestions };
   });
   const totals: Record<ParityState, number> = { covered: 0, partial: 0, unproven: 0, planned: 0, missing: 0 };
   for (const row of rows) totals[row.state] += 1;
-  const group = (selected: readonly ParityRow[]): { total: number; covered: number; coverage: number } => {
+  if (skipped) limitations.push(`Title suggestions do not start from words found in more than ${MAX_TITLES_PER_WORD} unlinked titles, so some similar titles may be missing.`);
+  if (comparisons >= MAX_COMPARISONS) limitations.push("Title suggestions stop part of the way, because too many titles share words.");
+  const group = (selected: readonly ParityRow[]): { total: number; covered: number; coverage: number | null } => {
     const covered = selected.filter((row) => row.state === "covered").length;
     return { total: selected.length, covered, coverage: percent(covered, selected.length) };
   };
