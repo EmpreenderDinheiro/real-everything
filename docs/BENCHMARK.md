@@ -57,9 +57,9 @@ Our side: the code of this repository on 2026-12-23.
 | Design tokens from CSS | yes | not found | not found | not found |
 | SQLite | schema only | schema and rows | via rea | via rea |
 | Product feature ledger and parity | yes | partial | partial | partial |
-| Version diff of an app | yes | yes | native functions | not found |
+| Version diff of an app | yes | yes | native functions | via rea |
 | Native decompilation | external back end | yes, external engines | yes, external engines | via rea, IDA |
-| Dynamic analysis | no | yes | partial (imports traces) | yes |
+| Dynamic analysis | no | yes | via rea, imports traces | yes |
 | Mobile and firmware | no | yes | yes | via rea |
 | Agent isolation | partial | no | partial | yes (Docker) |
 | MCP server | yes | yes | yes | internal only |
@@ -140,8 +140,9 @@ than a CLI.
 
 **Ideas we adopt.** Keep what is verified visibly apart from what an agent concluded (our `confidence` field).
 
-**What we do differently.** We do not produce or export reconstructed source. The ledger check rejects prose that
-repeats eight or more consecutive words of the analysed files ([`src/ledger/check.ts`](../src/ledger/check.ts)).
+**What we do differently.** We do not produce or export reconstructed source. Given the application, the ledger check
+rejects prose that repeats eight or more consecutive words of its text files, a number that can be changed
+([`src/ledger/check.ts`](../src/ledger/check.ts)).
 
 ### 3.3 harness-for-rea
 
@@ -162,7 +163,8 @@ analyses the target inside a Docker container with rea installed (`README.md`;
   (`specs/vector-replay/requirements.md`).
 
 **Gaps for our use.** It is an agent runner, not an analyzer: the Electron reading is rea's. It needs Docker and model
-providers, and what the agents read goes to those providers. We found no version diff or product ledger.
+providers, and what the agents read goes to those providers. We found no version diff of its own and no
+product ledger.
 
 **Ideas we adopt.** A machine-checked format for what an analysis concludes (our ledger schema) and a list of open
 questions (`unknowns`, [`src/ledger/schema.ts`](../src/ledger/schema.ts)).
@@ -208,7 +210,7 @@ question is about a binary, a runtime behaviour or a platform we do not read.
 | One definition serving CLI and MCP | rea (shared workflows) | done: [`src/registry.ts`](../src/registry.ts) |
 | Treat target text as data; never execute it | rea, decomp.anything | done: server instructions, [`src/mcp/server.ts`](../src/mcp/server.ts) |
 | Read and write roots for agents | own improvement | done: [`src/core/policy.ts`](../src/core/policy.ts) |
-| Secret redaction on all output | harness-for-rea redacts its event log | done: [`src/core/redact.ts`](../src/core/redact.ts) |
+| Secret redaction on results, errors and rendered ledgers, not on extracted files | harness-for-rea redacts its event log | done: [`src/core/redact.ts`](../src/core/redact.ts) |
 | Follow IPC wrappers across minified chunks, list one-ended channels | own improvement | done: [`src/electron/ipc.ts`](../src/electron/ipc.ts), `flow.ts` |
 | Global shortcuts, menus, tray, weakened preferences | own improvement | done: [`src/electron/surface.ts`](../src/electron/surface.ts) |
 | Design tokens measured from CSS | own improvement | done: [`src/design/tokens.ts`](../src/design/tokens.ts) |
@@ -233,16 +235,15 @@ question is about a binary, a runtime behaviour or a platform we do not read.
 
 No source file in this repository was found to be copied from the three projects, and none is known to be.
 
-The check, repeated on 2026-12-23 after the review fixes: every `.ts` file under `src` and `test` was compared with the
-TypeScript, JavaScript, Python and Java files of the three clones, looking for four or more consecutive identical
-lines, blank lines aside, after normalizing whitespace. It matched in these places:
+The check, repeated on 2026-12-23 after the review fixes: every `.ts` file under `src` and `test`  was compared with the TypeScript, JavaScript, Python and Java files of the three clones, looking for four or
+more consecutive identical lines, blank lines aside, after normalizing whitespace. It matched in these places:
 
 - The nine Electron fuse names, in order, in `src/electron/fuses.ts` and in rea's
   `src/domain/electron/electronFuses.ts`. They are the public names and positions of the `@electron/fuses` v1 schema,
-  which our file cites as its source.
+  which our file cites as its source. Our test of that file holds the same names.
 - A run of `case` labels naming standard syntax-tree node types, in `src/js/inventory.ts` and in one of rea's scripts.
-- Four runs of closing brackets and everyday statements, such as closing a file in a `finally` block or declaring a
-  `--help` option.
+- About two dozen short runs, mostly closing brackets and everyday statements, such as closing a file in a `finally`
+  block or declaring a `--help` option.
 
 This check finds literal copies only. It cannot show that no code was paraphrased.
 
