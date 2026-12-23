@@ -118,13 +118,43 @@ const WORD = new RegExp(`${SOLO}|(?:(?!${SOLO})[\\p{L}\\p{M}\\p{N}'])+`, "gu");
 
 /** Quotation marks around a word are not part of it; the apostrophe inside "don't" is. */
 function* words(text: string): Generator<string> {
-  for (const [match] of text.toLowerCase().matchAll(WORD)) {
+  for (const [match] of text.normalize("NFC").replace(/[\u2018\u2019\u02bc]/g, "'").toLowerCase().matchAll(WORD)) {
     let start = 0;
     let end = match.length;
     while (start < end && match[start] === "'") start += 1;
     while (end > start && match[end - 1] === "'") end -= 1;
     if (start < end) yield match.slice(start, end);
   }
+}
+
+const NAMED = new Map(Object.entries({ amp: "&", lt: "<", gt: ">", quot: '"', apos: "'", lsquo: "'", rsquo: "'", ldquo: '"', rdquo: '"', nbsp: " ", ndash: " ", mdash: " ", hellip: " ", szlig: "ß" }));
+const ACCENTS = new Map(Object.entries({ acute: "\u0301", grave: "\u0300", circ: "\u0302", tilde: "\u0303", uml: "\u0308", cedil: "\u0327", ring: "\u030a" }));
+const ESCAPE = /\\(?:x([0-9a-f]{2})|u([0-9a-f]{4})|u\{([0-9a-f]{1,6})\}|(\r\n|[^]))/gi;
+const ENTITY = /&(?:#(\d{1,7})|#x([0-9a-f]{1,6})|([a-z]{2,8}));/gi;
+
+function character(code: number): string {
+  return code <= 0x10ffff ? String.fromCodePoint(code) : " ";
+}
+
+/** The text a person would see: bundlers write accented letters, quotes and line breaks as escapes. */
+function decode(file: string, text: string, unknown: Set<string>): string {
+  let result = text;
+  if (/\.(?:js|mjs|cjs|html|json)$/i.test(file)) {
+    result = result.replace(ESCAPE, (_, x?: string, u?: string, long?: string, other?: string) => {
+      if (other === undefined) return character(Number.parseInt((x ?? u ?? long) as string, 16));
+      if (/[\r\n]/.test(other)) return "";
+      return /[nrtvfb0]/.test(other) ? " " : other;
+    });
+  }
+  return result.replace(ENTITY, (whole, decimal?: string, hex?: string, name = "") => {
+    if (decimal !== undefined) return character(Number(decimal));
+    if (hex !== undefined) return character(Number.parseInt(hex, 16));
+    const accent = ACCENTS.get(name.slice(1));
+    if (accent !== undefined) return `${name[0]}${accent}`;
+    const known = NAMED.get(name);
+    if (known === undefined && /\.html$/i.test(file)) unknown.add(whole);
+    return known ?? whole;
+  });
 }
 
 interface Pointer {
@@ -198,6 +228,7 @@ export async function checkAgainstSource(ledger: Ledger, source: AppSource, run 
   const searching = passages.size > 0;
   const skipped: string[] = [];
   const unread: string[] = [];
+  const unknown = new Set<string>();
   for (const { path: file } of source.files) {
     const wanted = pointers.get(file);
     const search = searching && SEARCHED.test(file);
@@ -212,8 +243,7 @@ export async function checkAgainstSource(ledger: Ledger, source: AppSource, run 
     }
     if (wanted) for (const issue of checkPositions(file, bytes, wanted)) issues.push(issue);
     if (!search) continue;
-    let text = bytes.toString("utf8");
-    if (/\.(?:js|mjs|cjs|html)$/i.test(file)) text = text.replaceAll("\\'", "'");
+    const text = decode(file, bytes.toString("utf8"), unknown);
     const window: string[] = [];
     for (const word of words(text)) {
       window.push(word);
@@ -227,6 +257,8 @@ export async function checkAgainstSource(ledger: Ledger, source: AppSource, run 
       passages.delete(key);
     }
   }
+  if (searching) limitations.push("A copied passage is not found when tags stand between its words, or when the code puts it together from several strings.");
+  if (unknown.size > 0) limitations.push(`Character references that are not decoded may hide a copied passage: ${some([...unknown])}.`);
   if (skipped.length > 0) limitations.push(`Copied passages were not searched for in ${skipped.length} files of types that are not read: ${some(skipped)}.`);
   if (unread.length > 0) limitations.push(`${unread.length} files could not be read, so nothing in them was checked: ${some(unread)}.`);
   for (const [feature, file] of copied) issues.push({ severity: "error", feature, message: `Repeats ${run} or more consecutive words found in ${file}; describe it in your own words` });

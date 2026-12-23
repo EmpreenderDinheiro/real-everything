@@ -3,7 +3,7 @@ import path from "node:path";
 import { z } from "zod";
 import { type OperationContext, defineOperation } from "../core/operation.ts";
 import { resolveWritable } from "../core/policy.ts";
-import { redact, redactDeep } from "../core/redact.ts";
+import { REDACTED, redact, redactDeep } from "../core/redact.ts";
 import { readTarget, withSource } from "../core/source.ts";
 import { RevError } from "../core/types.ts";
 import { type Issue, checkAgainstSource, checkArtifacts, checkLedger, structureProblem } from "./check.ts";
@@ -45,11 +45,21 @@ async function readLedger(context: OperationContext, file: string): Promise<Ledg
   return parsed.data;
 }
 
-/** The last pass over the rendered text; callers redact their data before rendering too. */
+/** A copy without secrets. Some values only look like one next to their name. */
+function redactLedger(ledger: Ledger): Ledger {
+  const clean = redactDeep(ledger) as Ledger;
+  for (const measure of clean.features.flatMap((feature) => feature.measures)) {
+    const line = `${measure.name}: ${measure.value}`;
+    if (redact(line) !== line) measure.value = REDACTED;
+  }
+  return clean;
+}
+
+/** Callers redact their data before rendering. Doing it here could swallow a mark that keeps text from being markup. */
 async function save({ policy }: OperationContext, output: string, text: string): Promise<string> {
   const file = await resolveWritable(policy, output);
   await mkdir(path.dirname(file), { recursive: true });
-  await writeFile(file, redact(text));
+  await writeFile(file, text);
   return file;
 }
 
@@ -92,7 +102,7 @@ export const ledgerRender = defineOperation({
   writes: true,
   run: async (input, context) => {
     const ledger = await readLedger(context, input.ledger);
-    return { data: { output: await save(context, input.output, renderLedger(redactDeep(ledger) as Ledger)), features: ledger.features.length }, limitations: [] };
+    return { data: { output: await save(context, input.output, renderLedger(redactLedger(ledger))), features: ledger.features.length }, limitations: [] };
   },
 });
 

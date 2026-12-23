@@ -178,6 +178,17 @@ test("keys are redacted before Markdown escaping can hide them", async (t) => {
   }
 });
 
+test("redaction cannot open a code span, and a value that is secret next to its name is hidden", async (t) => {
+  const root = await tempDir(t);
+  const measures = [{ name: "password", value: "secret: x<img src=x>" }, { name: "api_key", value: "Zq8xW2mN5pL0" }, { name: "Width", value: "320 px" }];
+  await writeTree(root, { "ledger.json": JSON.stringify(ledger([feature("a", { measures })])) });
+  await ledgerRender.run({ ledger: path.join(root, "ledger.json"), output: path.join(root, "ledger.md") }, context);
+  const text = await readFile(path.join(root, "ledger.md"), "utf8");
+  assert.doesNotMatch(text.replace(/`[^`\n]*`/g, ""), /</);
+  assert.ok(!text.includes("Zq8xW2mN5pL0"));
+  assert.match(text, /`320 px`/);
+});
+
 test("application text cannot become HTML, structure or links", () => {
   const text = renderLedger(parse(ledger([feature("x", { evidence: [{ file: "a``<img src=x onerror=alert(1)>``b.js" }] })])));
   assert.match(text, /``` a``<img src=x onerror=alert\(1\)>``b\.js ```/);
@@ -212,6 +223,23 @@ test("finds copies in scripts without spaces and behind escapes, and says what w
   assert.deepEqual(issues.map((issue) => issue.feature).sort(), ["f0", "f1", "f2", "f3"]);
   assert.match(limitations.join("\n"), /not searched for in 2 files.*c\.ts, d\.png/);
   assert.match(limitations.join("\n"), /without spaces between words/);
+});
+
+test("finds copies written with escapes and character references", async () => {
+  const cases: [string, string, string][] = [
+    ["a.js", String.raw`x("Suas notas n\xE3o est\xE3o dispon\u00edveis agora neste computador antigo")`, "Suas notas não estão disponíveis agora neste computador antigo"],
+    ["a.json", String.raw`{"a":"\u6211\u4eec\u4f1a\u4fdd\u5b58\u60a8\u7684\u7b14\u8bb0"}`, "我们会保存您的笔记"],
+    ["a.js", String.raw`x("Please keep\nyour notes\nsafe in\nthis\u{20}old vault")`, "Please keep your notes safe in this old vault"],
+    ["a.html", "<p>We don&#39;t keep the n&atilde;o&nbsp;notes in this vault &toString;</p>", "We don’t keep the não notes in this vault"],
+    ["a.md", "We don’t keep any old notes in this vault", "We don't keep any old notes in this vault"],
+  ];
+  for (const [file, text, description] of cases) {
+    const limitations: string[] = [];
+    const issues = await checkAgainstSource(parse(ledger([feature("a", { description, evidence: [] })])), memorySource({ [file]: text }), 8, limitations);
+    assert.equal(issues.length, 1, text);
+    assert.match(limitations.join("\n"), /when tags stand between its words/);
+    assert.equal(/not decoded.*&toString;/.test(limitations.join("\n")), file === "a.html");
+  }
 });
 
 test("says when the build was not verified", async (t) => {
@@ -269,6 +297,19 @@ test("limits the words that are searched for copies", async () => {
   const limitations: string[] = [];
   await checkAgainstSource(parse(ledger(features)), memorySource({ "main.js": "one" }), 8, limitations);
   assert.match(limitations.join("\n"), /first 500000 words/);
+});
+
+test("title suggestions stop when very many titles share words", () => {
+  // 60 one-letter words per title; each word is in about 75 titles, so nearly every pair has one in common.
+  const titles = Array.from({ length: 1500 }, (_, title) => Array.from({ length: 60 }, (_, word) => String.fromCodePoint(0x4e00 + ((title * 7919 + word * word * 31 + word * title) % 1200))).join(" "));
+  const make = (prefix: string, list: readonly string[]) => parse(ledger(list.map((title, index) => feature(`${prefix}.${index}`, { title }))));
+  const suggestions = (list: readonly string[]): string => {
+    const limitations: string[] = [];
+    compareLedgers(make("a", list), make("b", list), limitations);
+    return limitations.join();
+  };
+  assert.match(suggestions(titles), /stop part of the way/);
+  assert.equal(suggestions(["Save a note", "Save a folder"]), "");
 });
 
 test("large ledgers take linear time", async () => {

@@ -58,6 +58,7 @@ function stateOf(claims: readonly Feature[]): ParityState {
 
 /** A word in more titles than this does not pick candidates: comparing every pair would be quadratic. */
 const MAX_TITLES_PER_WORD = 100;
+const MAX_COMPARISONS = 500_000;
 
 export function compareLedgers(reference: Ledger, target: Ledger, limitations: string[] = []): ParityReport {
   const problems: string[] = [];
@@ -86,13 +87,16 @@ export function compareLedgers(reference: Ledger, target: Ledger, limitations: s
     }
   }
   let skipped = false;
+  let comparisons = 0;
   const suggest = (own: Set<string>): string[] => {
+    if (comparisons >= MAX_COMPARISONS) return [];
     const candidates = new Set<number>();
     for (const word of own) {
       const list = index.get(word) ?? [];
       if (list.length > MAX_TITLES_PER_WORD) skipped = true;
       else for (const position of list) candidates.add(position);
     }
+    comparisons += candidates.size;
     const scored = [...candidates].sort((a, b) => a - b).map((position) => ({ id: loose[position]!.feature.id, score: similarity(own, loose[position]!.words) }));
     return scored.filter((item) => item.score >= 0.5).sort((a, b) => b.score - a.score).slice(0, 3).map((item) => item.id);
   };
@@ -104,6 +108,7 @@ export function compareLedgers(reference: Ledger, target: Ledger, limitations: s
   const totals: Record<ParityState, number> = { covered: 0, partial: 0, unproven: 0, planned: 0, missing: 0 };
   for (const row of rows) totals[row.state] += 1;
   if (skipped) limitations.push(`Title suggestions do not start from words found in more than ${MAX_TITLES_PER_WORD} unlinked titles, so some similar titles may be missing.`);
+  if (comparisons >= MAX_COMPARISONS) limitations.push("Title suggestions stop part of the way, because too many titles share words.");
   const group = (selected: readonly ParityRow[]): { total: number; covered: number; coverage: number | null } => {
     const covered = selected.filter((row) => row.state === "covered").length;
     return { total: selected.length, covered, coverage: percent(covered, selected.length) };
