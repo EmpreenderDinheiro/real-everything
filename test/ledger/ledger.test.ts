@@ -103,6 +103,12 @@ test("diff matches rows by identity and can ignore keys", () => {
   ]);
   assert.deepEqual(diffValues({ line: 1, "a/b": 1 }, { line: 2, "a/b": 2 }, new Set(["line"])), [{ path: "/a~1b", before: 1, after: 2 }]);
   assert.deepEqual(diffValues([1, 1], [1, 1]), []);
+  // A name used twice is told apart by its other fields.
+  const both = [{ channel: "c", direction: "in", n: 1 }, { channel: "c", direction: "out", n: 1 }];
+  assert.deepEqual(diffValues(both, [both[1], { ...both[0], n: 2 }]), [{ path: "/c in/n", before: 1, after: 2 }]);
+  // Rows without a name: equal ones cancel out, whatever their order and position.
+  const row = (width: number, line: number) => ({ options: { width }, line });
+  assert.deepEqual(diffValues([row(1, 1), row(1, 2), row(2, 3)], [row(2, 9), row(1, 8), row(3, 7)], new Set(["line"])), [{ path: "", before: row(1, 1) }, { path: "", after: row(3, 7) }]);
   assert.deepEqual(diffValues({ __proto__: null, constructor: 1 }, { constructor: 1 }), []);
 });
 

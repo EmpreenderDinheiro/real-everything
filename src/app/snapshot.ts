@@ -16,8 +16,8 @@ const snapshotSchema = z.strictObject({
 });
 export type Snapshot = z.output<typeof snapshotSchema>;
 
-/** Positions and sizes move with every build, so they say nothing about behaviour. */
-const POSITION_KEYS = new Set(["evidence", "line", "column", "offset", "registrations", "uses", "via", "files", "file", "bytes"]);
+/** Positions, sizes and minified names move with every build, so they say nothing about behaviour. */
+const POSITION_KEYS = new Set(["evidence", "line", "column", "endLine", "offset", "registrations", "removals", "uses", "via", "files", "file", "bytes", "chunks", "root", "searched", "parsed"]);
 
 /** Bundlers put a content hash in file names; without it the same chunk of two builds has the same name. */
 export function stableName(file: string): string {
