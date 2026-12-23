@@ -7,6 +7,10 @@ import { RevError } from "../core/types.ts";
 const MAX_HEADER_BYTES = 128 * 1024 * 1024;
 const MAX_ENTRIES = 1_000_000;
 const MAX_DEPTH = 256;
+const MAX_SEGMENT_BYTES = 255;
+const MAX_PATH_LENGTH = 4096;
+/** Every entry repeats its parents' names, so a small header could otherwise expand to gigabytes. */
+const MAX_TOTAL_PATH_LENGTH = 256 * 1024 * 1024;
 
 export interface AsarEntry {
   path: string;
@@ -34,6 +38,7 @@ export interface AsarArchive {
 export function isSafeSegment(name: string): boolean {
   return (
     name.length > 0 &&
+    Buffer.byteLength(name) <= MAX_SEGMENT_BYTES &&
     name !== "." &&
     name !== ".." &&
     !/[\\/:*?"<>|\u0000-\u001f]/.test(name) &&
@@ -60,16 +65,19 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 function collect(root: unknown, dataStart: number, archiveSize: number): { entries: AsarEntry[]; problems: string[] } {
   const entries: AsarEntry[] = [];
   const problems: string[] = [];
+  let pathLength = 0;
   const visit = (node: unknown, segments: string[]): void => {
     if (!isRecord(node) || !isRecord(node.files)) throw new RevError("bad_asar", "Header directory has no file table.");
     if (segments.length > MAX_DEPTH) throw new RevError("bad_asar", "Header directories are nested too deeply.");
     for (const [name, child] of Object.entries(node.files)) {
-      const here = [...segments, name];
-      const label = here.join("/");
       if (!isSafeSegment(name)) {
-        problems.push(`Skipped an entry with an unsafe name: ${JSON.stringify(label).slice(0, 200)}`);
+        problems.push(`Skipped an entry with an unsafe name: ${JSON.stringify([...segments, name.slice(0, 200)].join("/")).slice(-200)}`);
         continue;
       }
+      const here = [...segments, name];
+      const label = here.join("/");
+      pathLength += label.length;
+      if (label.length > MAX_PATH_LENGTH || pathLength > MAX_TOTAL_PATH_LENGTH) throw new RevError("bad_asar", "Header paths are too long.");
       if (!isRecord(child)) {
         problems.push(`Skipped a malformed entry: ${label}`);
         continue;
@@ -106,7 +114,8 @@ function collect(root: unknown, dataStart: number, archiveSize: number): { entri
   return { entries, problems };
 }
 
-export async function openAsar(file: string): Promise<AsarArchive> {
+export async function openAsar(input: string): Promise<AsarArchive> {
+  const file = await realpath(input);
   const handle = await open(file, "r");
   try {
     const { size } = await handle.stat();
@@ -135,11 +144,15 @@ export async function openAsar(file: string): Promise<AsarArchive> {
         if (entry.type === "link") throw new RevError("is_link", `${entry.path} is a link.`);
         if (entry.position !== null) return readExactly(handle, entry.size, entry.position);
         // A link planted beside the archive must not lead the reader elsewhere.
-        const unpackedRoot = await realpath(`${file}.unpacked`);
+        const unpackedRoot = `${file}.unpacked`;
+        if (path.relative(await realpath(unpackedRoot), unpackedRoot) !== "") throw new RevError("outside_roots", "The unpacked directory is a link.");
         const unpackedPath = await realpath(path.join(unpackedRoot, ...entry.path.split("/")));
         if (!isInside(unpackedRoot, unpackedPath)) throw new RevError("outside_roots", `${entry.path} leads outside the unpacked directory.`);
         const unpackedFile = await open(unpackedPath, "r");
         try {
+          // The header states the size that limits were checked against.
+          const { size: actual } = await unpackedFile.stat();
+          if (actual !== entry.size) throw new RevError("size_mismatch", `${entry.path} has ${actual} bytes on disk, but the archive says ${entry.size}.`);
           return await unpackedFile.readFile();
         } finally {
           await unpackedFile.close();

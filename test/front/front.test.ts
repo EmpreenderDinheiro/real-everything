@@ -9,7 +9,7 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { runCli } from "../../src/cli/cli.ts";
 import { createServer } from "../../src/mcp/server.ts";
 import { operations } from "../../src/registry.ts";
-import { packAsar, tempDir, writeTree } from "../support/fixtures.ts";
+import { asarContainer, packAsar, tempDir, writeTree } from "../support/fixtures.ts";
 
 async function cli(...argv: string[]): Promise<{ code: number; out: string; err: string }> {
   let out = "";
@@ -51,7 +51,7 @@ test("the CLI runs, pages, saves and reports errors", async (t) => {
   assert.equal((await cli("asar", "list", path.join(root, "nope"))).code, 1);
   assert.equal((await cli("asar", "list")).code, 2);
   assert.equal((await cli("asar", "list", archive, "--limit", "x")).code, 2);
-  assert.equal((await cli("asar", "list", archive, "--nope")).code, 2);
+  for (const bad of ["--limit=0", "--limit=-1", "--offset=-1", "--nope"]) assert.equal((await cli("asar", "list", archive, bad)).code, 2, bad);
   assert.equal((await cli("nope")).code, 2);
 });
 
@@ -90,4 +90,16 @@ test("the stdio server answers a real client", async (t) => {
   const result = await client.callTool({ name: "asar_extract", arguments: { target: path.join(root, "app.asar"), output: path.join(root, "w", "x") } });
   assert.equal(body(result).value.files, 1);
   assert.equal(await readFile(path.join(root, "w", "x", "a.js"), "utf8"), "1");
+});
+
+test("MCP rejects unknown arguments and keeps the result when limitations pile up", async (t) => {
+  const header = { files: Object.fromEntries([...Array.from({ length: 2500 }, (_, index) => [`bad:${index}`, { size: 0, offset: "0" }]), ["ok.js", { size: 0, offset: "0" }]]) };
+  const root = await writeTree(await tempDir(t), { "app.asar": asarContainer(header) });
+  const client = await connect({ policy: { readRoots: [root], writeRoots: [] } });
+  t.after(() => client.close());
+  const target = path.join(root, "app.asar");
+  const listed = body(await client.callTool({ name: "asar_list", arguments: { target, view: { pointer: "/entries" } } }));
+  assert.equal(listed.value[0].path, "ok.js");
+  assert.equal(listed.limitationCount, 2500);
+  assert.equal((await client.callTool({ name: "asar_list", arguments: { target, maxBytes: 1 } })).isError, true);
 });
