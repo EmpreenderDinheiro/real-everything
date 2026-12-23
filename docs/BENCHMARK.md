@@ -163,7 +163,8 @@ analyses the target inside a Docker container with rea installed (`README.md`;
   (`specs/vector-replay/requirements.md`).
 
 **Gaps for our use.** It is an agent runner, not an analyzer: the Electron reading is rea's. It needs Docker and model
-providers, and what the agents read goes to those providers. We found no version diff or product ledger.
+providers, and what the agents read goes to those providers. We found no version diff of its own and no
+product ledger.
 
 **Ideas we adopt.** A machine-checked format for what an analysis concludes (our ledger schema) and a list of open
 questions (`unknowns`, [`src/ledger/schema.ts`](../src/ledger/schema.ts)).
