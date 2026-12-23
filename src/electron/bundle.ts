@@ -1,0 +1,213 @@
+/**
+ * Which JavaScript of an application runs where. The main process and preload scripts are parsed together so
+ * names can be followed between chunks; renderer files are only listed, to be read one at a time.
+ */
+import path from "node:path";
+import type { AppSource } from "../core/source.ts";
+import { errorMessage } from "../core/types.ts";
+import { JsProgram, type Module, objectProperty, parseModule, propertyName } from "../js/program.ts";
+import { type Node, isJavaScript } from "../js/parse.ts";
+import { walk } from "../js/scope.ts";
+import { indexProgram, trace } from "./flow.ts";
+import { type Located, filePaths } from "./values.ts";
+
+export type ProcessKind = "main" | "preload" | "utility" | "renderer";
+
+export interface Bundle {
+  /** Main process, preload and utility files. */
+  program: JsProgram;
+  kinds: Map<string, ProcessKind>;
+  renderer: string[];
+  entry: string | null;
+  limitations: string[];
+}
+
+const isPackaged = (file: string): boolean => /(^|\/)node_modules\//.test(file);
+
+/** Relative modules a file pulls in: static imports, re-exports, literal `import()` and `require()`. */
+function references(module: Module): string[] {
+  const found: string[] = [];
+  const add = (node: Node | null | undefined): void => {
+    if (node?.type === "Literal" && typeof node.value === "string" && node.value.startsWith(".")) found.push(node.value);
+    else if (node?.type === "TemplateLiteral" && node.expressions.length === 0) {
+      const text = node.quasis[0]?.value.cooked;
+      if (text?.startsWith(".")) found.push(text);
+    }
+  };
+  walk(module.ast, module.scopes, (node) => {
+    if (node.type === "ImportDeclaration" || node.type === "ExportAllDeclaration" || node.type === "ImportExpression") add(node.source);
+    else if (node.type === "ExportNamedDeclaration") add(node.source);
+    else if (node.type === "CallExpression" && node.callee.type === "Identifier" && node.callee.name === "require") add(node.arguments[0] as Node | undefined);
+  });
+  return found;
+}
+
+export function resolveFile(files: ReadonlySet<string>, base: string): string | null {
+  const normal = path.posix.normalize(base || ".");
+  for (const candidate of [normal, `${normal}.js`, `${normal}.cjs`, `${normal}.mjs`, path.posix.join(normal, "index.js"), path.posix.join(normal, "index.cjs"), path.posix.join(normal, "index.mjs")]) {
+    if (files.has(candidate) && isJavaScript(candidate)) return candidate;
+  }
+  return null;
+}
+
+interface Entries {
+  preload: string[];
+  utility: string[];
+  unresolved: Set<string>;
+}
+
+/** Preload scripts and child process entry points named by main process code. */
+function entryPoints(program: JsProgram): Entries {
+  const preload: string[] = [];
+  const utility: string[] = [];
+  const unresolved = new Set<string>();
+  const index = indexProgram(program);
+  const addPreload = (at: Located, certain: boolean): void => {
+    const found = filePaths(program, at);
+    preload.push(...found);
+    if (found.length === 0 && certain) unresolved.add(`A preload script path is computed at run time (${at.module.file}).`);
+  };
+  for (const module of program.modules.values()) {
+    walk(module.ast, module.scopes, (node, scope) => {
+      if (node.type === "ObjectExpression") {
+        const value = objectProperty(node, "preload") ?? objectProperty(node, "preloadPath");
+        // Other libraries use `preload` for flags; only report a miss next to window preferences.
+        const preferences = ["contextIsolation", "nodeIntegration", "sandbox"].some((key) => objectProperty(node, key));
+        if (value && !(value.type === "Literal" && typeof value.value !== "string") && !(value.type === "UnaryExpression")) addPreload({ module, scope, node: value }, preferences);
+      } else if (node.type === "AssignmentExpression" && node.left.type === "MemberExpression" && propertyName(node.left) === "preload") {
+        addPreload({ module, scope, node: node.right }, false);
+      } else if (node.type === "CallExpression" && node.callee.type === "MemberExpression") {
+        const method = propertyName(node.callee);
+        const [first] = node.arguments;
+        if (method === "registerPreloadScript" && first?.type === "ObjectExpression") {
+          const file = objectProperty(first, "filePath");
+          if (file) addPreload({ module, scope, node: file }, false);
+        } else if (method === "setPreloads" && first?.type === "ArrayExpression") {
+          for (const element of first.elements) if (element && element.type !== "SpreadElement") addPreload({ module, scope, node: element }, true);
+        }
+      }
+    });
+  }
+  const { hits } = trace(index, (site) => {
+    const { module, scope, node } = site;
+    if (node.callee.type === "Super") return null;
+    const member = program.packageMember(module, scope, node.callee);
+    const name = member?.path.join(".");
+    if (node.type === "NewExpression") return member?.source === "worker_threads" && name === "Worker" ? { verb: "Worker", argument: 0 } : null;
+    if (program.electronMember(module, scope, node.callee) === "utilityProcess.fork") return { verb: "utilityProcess.fork", argument: 0 };
+    return member?.source === "child_process" && name === "fork" ? { verb: "child_process.fork", argument: 0 } : null;
+  });
+  for (const hit of hits) {
+    const found = hit.value ? filePaths(program, hit.value) : [];
+    utility.push(...found);
+    if (found.length === 0) unresolved.add(`A child process or worker entry point is computed at run time (${hit.site.module.file}).`);
+  }
+  return { preload, utility, unresolved };
+}
+
+/** Cheap text test before the cost of parsing: the file could reach electron's IPC or window APIs. */
+const MENTIONS = /\b(?:contextBridge|ipcRenderer|ipcMain|BrowserWindow|globalShortcut)\b/;
+const MENTIONS_MODULE = /["'`]electron(?:\/(?:main|renderer|common))?["'`]/;
+
+function usedRoots(program: JsProgram, module: Module): Set<string> {
+  const roots = new Set<string>();
+  walk(module.ast, module.scopes, (node, scope) => {
+    if (node.type !== "MemberExpression" && node.type !== "Identifier") return;
+    const [root] = program.electronMember(module, scope, node)?.split(".") ?? [];
+    if (root) roots.add(root);
+  });
+  return roots;
+}
+
+export async function loadBundle(source: AppSource): Promise<Bundle> {
+  const limitations = [...source.problems];
+  const files = new Set(source.files.map((file) => file.path));
+  const kinds = new Map<string, ProcessKind>();
+  const modules = new Map<string, Module>();
+  const failed = new Set<string>();
+
+  const parse = async (file: string): Promise<Module | null> => {
+    const known = modules.get(file);
+    if (known) return known;
+    if (failed.has(file)) return null;
+    try {
+      const module = parseModule(file, await source.readText(file));
+      modules.set(file, module);
+      return module;
+    } catch (error) {
+      failed.add(file);
+      limitations.push(`Not analysed, could not parse ${file}: ${errorMessage(error)}`);
+      return null;
+    }
+  };
+  const load = async (start: string, kind: ProcessKind): Promise<void> => {
+    const pending = [start];
+    while (pending.length > 0) {
+      const file = pending.pop() as string;
+      if (kinds.has(file)) continue;
+      kinds.set(file, kind);
+      const module = await parse(file);
+      if (!module) continue;
+      for (const specifier of references(module)) {
+        const next = resolveFile(files, path.posix.join(path.posix.dirname(file), specifier));
+        if (next) pending.push(next);
+      }
+    }
+  };
+
+  let entry: string | null = null;
+  if (files.has("package.json")) {
+    try {
+      const manifest = JSON.parse(await source.readText("package.json")) as { main?: unknown };
+      entry = resolveFile(files, typeof manifest.main === "string" ? manifest.main : "index.js");
+    } catch (error) {
+      limitations.push(`Could not read package.json: ${errorMessage(error)}`);
+    }
+  }
+  if (entry) await load(entry, "main");
+  else limitations.push("No main process entry point was found through package.json; files are classified by what they use.");
+
+  // Preload scripts are claimed before utilities and both may name further entry points.
+  const unresolved = new Set<string>();
+  for (let round = 0; round < 3; round += 1) {
+    const before = kinds.size;
+    const found = entryPoints(new JsProgram([...modules.values()].filter((module) => kinds.get(module.file) !== "preload")));
+    for (const [list, kind] of [[found.preload, "preload"], [found.utility, "utility"]] as const) {
+      for (const target of list) {
+        const file = resolveFile(files, target);
+        if (file) await load(file, kind);
+        else unresolved.add(`A ${kind} script named by the main process is not among the files: ${target}`);
+      }
+    }
+    for (const message of found.unresolved) unresolved.add(message);
+    if (kinds.size === before) break;
+  }
+
+  // Files nothing names, that still use electron directly.
+  const renderer: string[] = [];
+  for (const { path: file } of source.files) {
+    if (!isJavaScript(file) || isPackaged(file) || kinds.has(file)) continue;
+    const text = await source.readText(file).catch((error: unknown) => {
+      limitations.push(`Could not read ${file}: ${errorMessage(error)}`);
+      return null;
+    });
+    if (text === null) continue;
+    let kind: ProcessKind = "renderer";
+    if (MENTIONS.test(text) && MENTIONS_MODULE.test(text)) {
+      const module = await parse(file);
+      if (!module) continue;
+      const roots = usedRoots(new JsProgram([module]), module);
+      if (roots.has("contextBridge") || roots.has("ipcRenderer")) kind = "preload";
+      else if (roots.has("ipcMain") || roots.has("BrowserWindow") || roots.has("globalShortcut")) kind = "main";
+      if (kind === "renderer") modules.delete(file);
+    }
+    if (kind === "renderer") {
+      kinds.set(file, kind);
+      renderer.push(file);
+    } else await load(file, kind);
+  }
+
+  if ([...files].some((file) => file.endsWith(".jsc"))) limitations.push("Compiled V8 bytecode (.jsc) is present and was not analysed.");
+  limitations.push(...unresolved);
+  return { program: new JsProgram(modules.values()), kinds, renderer, entry, limitations };
+}
