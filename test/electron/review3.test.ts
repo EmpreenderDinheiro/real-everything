@@ -86,6 +86,7 @@ test("a key that cannot be read may replace the preferences before it", async ()
   const confidence = async (options: string) => (await analyseSurface(app(`${electron}new W(${options})`))).data.securityFindings.map((finding) => finding.confidence);
   assert.deepEqual(await confidence("{ webPreferences: { sandbox: false }, [k]: v }"), ["inferred"]);
   assert.deepEqual(await confidence('{ webPreferences: { sandbox: false }, ["width"]: 1 }'), ["confirmed"]);
+  assert.deepEqual(await confidence('{ ["webPreferences"]: { sandbox: false } }'), ["confirmed"]);
 });
 
 test("a window that an inner function replaces is shared", async () => {
@@ -100,4 +101,23 @@ test("reads chunks assigned as one object, and counts ES module chunks that are 
   assert.deepEqual(whole.data.dialogs.map((dialog) => dialog.method), ["showOpenDialog"]);
   const es = await analyseSurface(app(main, { "7.mjs": `export const __webpack_ids__=[7];export const __webpack_modules__=${table};` }));
   assert.ok(es.limitations.some((text) => /^1 webpack chunks in ES module form/.test(text)), es.limitations.join("\n"));
+});
+
+test("a spread constant that is written to or passed on may replace the preferences before it", async () => {
+  const confidence = async (before: string, options = "{ webPreferences: { sandbox: false }, ...z }") =>
+    (await analyseSurface(app(`${electron}const z = { width: 1 }; ${before}; new W(${options})`))).data.securityFindings.map((finding) => finding.confidence);
+  for (const change of ["z.webPreferences = { sandbox: true }", "if (process.env.SAFE) z.webPreferences = { sandbox: true }", "Object.assign(z, cfg)", "z[k] = v", "fill(z)"]) {
+    assert.deepEqual(await confidence(change), ["inferred"], change);
+    assert.deepEqual(await confidence(change, "{ ...z, webPreferences: { sandbox: false } }"), ["confirmed"], change);
+  }
+  assert.deepEqual(await confidence(""), ["confirmed"]);
+  // The same constant spread twice is read once and gives the same answer again.
+  assert.deepEqual(await confidence("", "{ webPreferences: { sandbox: false }, ...z, ...z }"), ["confirmed"]);
+});
+
+test("many spreads and keys after the preferences take linear time", async () => {
+  const count = 12_000;
+  const start = performance.now();
+  await analyseSurface(app(`${electron}new W({webPreferences:{sandbox:false},${"...{},".repeat(count)}${Array.from({ length: count }, (_, key) => `k${key}:1`).join()}})`));
+  assert.ok(performance.now() - start < 8_000);
 });

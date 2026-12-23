@@ -590,7 +590,7 @@ export async function analyseSurface(source: AppSource) {
     return { type, evidence: module.at(node.start), options, ...(conditional.length > 0 ? { conditional } : {}), calls: calls.get(node) ?? [] };
   });
   if (computed) limitations.add(`Some window options are only known at run time and are shown as ${COMPUTED}.`);
-  if (windows.length > 0) limitations.add("Calls on a window are listed when they are made on the variable or field that received it, not after it is passed elsewhere.");
+  if (windows.length > 0) limitations.add("Calls on a window are listed when they are made on the variable or field that received it, not after it is passed elsewhere. When a function makes a window and then calls another that replaces it, later calls are listed for the first only.");
 
   if (windows.length > 0 || findings.length > 0) limitations.add("Preferences that are not set use the defaults of the application's Electron version.");
 
