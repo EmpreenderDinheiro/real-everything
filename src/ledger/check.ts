@@ -1,3 +1,7 @@
+import { createHash } from "node:crypto";
+import { createReadStream } from "node:fs";
+import path from "node:path";
+import { type Policy, resolveReadable } from "../core/policy.ts";
 import type { AppSource } from "../core/source.ts";
 import { looksLikeSecret } from "../core/redact.ts";
 import { lineIndex } from "../js/parse.ts";
@@ -46,6 +50,28 @@ function* strings(ledger: Ledger): Generator<{ feature: string | null; value: st
     const texts = [feature.title, feature.description, ...feature.behaviour, ...feature.acceptance, ...feature.gaps, ...feature.measures.map((item) => item.value), ...feature.evidence.map((item) => item.note ?? "")];
     for (const value of texts) if (value) yield { feature: feature.id, value };
   }
+}
+
+/** Evidence only means something for the build it was read from, so the files the ledger names must be the ones given. */
+export async function checkArtifacts(ledger: Ledger, source: AppSource, policy: Policy): Promise<Issue[]> {
+  const issues: Issue[] = [];
+  const root = source.installRoot ?? (source.kind === "directory" ? source.location : path.dirname(source.location));
+  for (const { file, sha256 } of ledger.subject.artifacts) {
+    if (sha256 === undefined) continue;
+    // A bare archive has no folder around it, so only its name can be compared.
+    const relative = source.kind === "asar" && source.installRoot === null ? path.posix.basename(file) : file;
+    const candidate = path.resolve(root, relative);
+    const inside = candidate.startsWith(root + path.sep);
+    const real = inside ? await resolveReadable(policy, candidate).catch(() => null) : null;
+    if (real === null) {
+      issues.push({ severity: "warning", feature: null, message: `Artifact is not in the target, so its hash was not checked: ${file}` });
+      continue;
+    }
+    const hash = createHash("sha256");
+    for await (const chunk of createReadStream(real)) hash.update(chunk as Buffer);
+    if (hash.digest("hex") !== sha256) issues.push({ severity: "error", feature: null, message: `The ledger was made from another build: ${file} has a different hash` });
+  }
+  return issues;
 }
 
 const WORD = /[\p{L}\p{N}']+/gu;
