@@ -1,9 +1,11 @@
 import { createHash } from "node:crypto";
 import { createReadStream } from "node:fs";
+import { stat } from "node:fs/promises";
 import path from "node:path";
 import { type Policy, resolveReadable } from "../core/policy.ts";
 import type { AppSource } from "../core/source.ts";
 import { looksLikeSecret } from "../core/redact.ts";
+import { errorMessage } from "../core/types.ts";
 import { lineIndex } from "../js/parse.ts";
 import type { Ledger } from "./schema.ts";
 
@@ -15,7 +17,21 @@ export interface Issue {
 }
 
 function duplicates(values: readonly string[]): string[] {
-  return [...new Set(values.filter((value, index) => values.indexOf(value) !== index))];
+  const seen = new Set<string>();
+  const repeated = new Set<string>();
+  for (const value of values) (seen.has(value) ? repeated : seen).add(value);
+  return [...repeated];
+}
+
+/** Why a ledger cannot be rendered or compared, or null: rows would be lost or counted twice. */
+export function structureProblem(ledger: Ledger): string | null {
+  const [feature] = duplicates(ledger.features.map((item) => item.id));
+  if (feature !== undefined) return `feature id used more than once: ${feature}`;
+  const [area] = duplicates(ledger.areas.map((item) => item.id));
+  if (area !== undefined) return `area id used more than once: ${area}`;
+  const areas = new Set(ledger.areas.map((item) => item.id));
+  const lost = ledger.features.find((item) => !areas.has(item.area));
+  return lost ? `unknown area: ${lost.area}` : null;
 }
 
 /** Rules a schema cannot express. */
@@ -52,10 +68,17 @@ function* strings(ledger: Ledger): Generator<{ feature: string | null; value: st
   }
 }
 
+/** Names a few and counts the others, so a large application does not flood the report. */
+function some(names: readonly string[]): string {
+  return names.length <= 20 ? names.join(", ") : `${names.slice(0, 20).join(", ")} and ${names.length - 20} more`;
+}
+
 /** Evidence only means something for the build it was read from, so the files the ledger names must be the ones given. */
-export async function checkArtifacts(ledger: Ledger, source: AppSource, policy: Policy): Promise<Issue[]> {
+export async function checkArtifacts(ledger: Ledger, source: AppSource, policy: Policy, limitations: string[] = []): Promise<Issue[]> {
   const issues: Issue[] = [];
   const root = source.installRoot ?? (source.kind === "directory" ? source.location : path.dirname(source.location));
+  const hashes = new Map<string, string>();
+  let verified = false;
   for (const { file, sha256 } of ledger.subject.artifacts) {
     if (sha256 === undefined) continue;
     // A bare archive has no folder around it, so only its name can be compared.
@@ -63,72 +86,149 @@ export async function checkArtifacts(ledger: Ledger, source: AppSource, policy: 
     const candidate = path.resolve(root, relative);
     const inside = candidate.startsWith(root + path.sep);
     const real = inside ? await resolveReadable(policy, candidate).catch(() => null) : null;
-    if (real === null) {
-      issues.push({ severity: "warning", feature: null, message: `Artifact is not in the target, so its hash was not checked: ${file}` });
+    if (real === null || !(await stat(real)).isFile()) {
+      issues.push({ severity: "warning", feature: null, message: `Artifact is not a file in the target, so its hash was not checked: ${file}` });
       continue;
     }
-    const hash = createHash("sha256");
-    for await (const chunk of createReadStream(real)) hash.update(chunk as Buffer);
-    if (hash.digest("hex") !== sha256) issues.push({ severity: "error", feature: null, message: `The ledger was made from another build: ${file} has a different hash` });
+    let digest = hashes.get(real);
+    if (digest === undefined) {
+      const hash = createHash("sha256");
+      try {
+        for await (const chunk of createReadStream(real)) hash.update(chunk as Buffer);
+      } catch (error) {
+        limitations.push(`Hash not checked, because the file could not be read: ${file} (${errorMessage(error)})`);
+        continue;
+      }
+      digest = hash.digest("hex");
+      hashes.set(real, digest);
+    }
+    if (source.kind === "asar" && real === source.location) verified = true;
+    if (digest !== sha256) issues.push({ severity: "error", feature: null, message: `The ledger was made from another build: ${file} has a different hash` });
   }
+  if (!verified) limitations.push("The build was not verified: no hash in the ledger was compared with the opened archive itself.");
   return issues;
 }
 
-const WORD = /[\p{L}\p{N}']+/gu;
+const SEARCHED = /\.(?:js|mjs|cjs|css|html|json|txt|md)$/i;
+const MAX_PASSAGE_WORDS = 500_000;
+/** Scripts written without spaces between words, where each character counts as a word. */
+const SOLO = "[\\p{sc=Han}\\p{sc=Hiragana}\\p{sc=Katakana}\\p{sc=Thai}\\p{sc=Lao}\\p{sc=Khmer}\\p{sc=Myanmar}\\u30fc\\uff70]";
+const SOLO_CHARACTER = new RegExp(SOLO, "u");
+const WORD = new RegExp(`${SOLO}|(?:(?!${SOLO})[\\p{L}\\p{M}\\p{N}'])+`, "gu");
+
+/** Quotation marks around a word are not part of it; the apostrophe inside "don't" is. */
+function* words(text: string): Generator<string> {
+  for (const [match] of text.toLowerCase().matchAll(WORD)) {
+    let start = 0;
+    let end = match.length;
+    while (start < end && match[start] === "'") start += 1;
+    while (end > start && match[end - 1] === "'") end -= 1;
+    if (start < end) yield match.slice(start, end);
+  }
+}
+
+interface Pointer {
+  feature: string;
+  line: number | undefined;
+  column: number | undefined;
+  offset: number | undefined;
+}
+
+function checkPositions(file: string, bytes: Buffer, wanted: readonly Pointer[]): Issue[] {
+  const issues: Issue[] = [];
+  // Minified scripts may hold a raw NUL, so the known text types are never taken for binary.
+  const binary = !SEARCHED.test(file) && bytes.includes(0);
+  const text = binary ? "" : bytes.toString("utf8");
+  const locate = lineIndex(text);
+  const lines = locate(text.length).line;
+  const ends = text.split("\n");
+  for (const { feature, line, column, offset } of wanted) {
+    const add = (message: string): void => void issues.push({ severity: "error", feature, message });
+    if (line !== undefined) {
+      if (binary) add(`Evidence gives a line in a binary file, where only an offset can be used: ${file}:${line}`);
+      else if (line > lines || (column !== undefined && column > (ends[line - 1]?.length ?? 0) + 1)) add(`Evidence position does not exist: ${file}:${line}${column === undefined ? "" : `:${column}`}`);
+    }
+    if (offset !== undefined && offset >= (binary ? bytes.length : text.length)) add(`Evidence offset is past the end of ${file}`);
+  }
+  return issues;
+}
 
 /**
  * Every pointer must land inside the application, and no prose may repeat a run of its words: the ledger describes,
  * it does not copy. `run` is the length of a copied passage, in words.
  */
-export async function checkAgainstSource(ledger: Ledger, source: AppSource, run = 8): Promise<Issue[]> {
+export async function checkAgainstSource(ledger: Ledger, source: AppSource, run = 8, limitations: string[] = []): Promise<Issue[]> {
   const issues: Issue[] = [];
-  const sizes = new Map(source.files.map((file) => [file.path, file.size]));
-  const pointers = new Map<string, { feature: string; line: number; column: number | undefined }[]>();
+  const present = new Set(source.files.map((file) => file.path));
+  const pointers = new Map<string, Pointer[]>();
   for (const feature of ledger.features) {
-    for (const evidence of feature.evidence) {
-      if (!sizes.has(evidence.file)) {
-        issues.push({ severity: "error", feature: feature.id, message: `Evidence file is not in the target: ${evidence.file}` });
-      } else if (evidence.line !== undefined) {
-        const list = pointers.get(evidence.file) ?? [];
-        list.push({ feature: feature.id, line: evidence.line, column: evidence.column });
-        pointers.set(evidence.file, list);
-      } else if (evidence.offset !== undefined && evidence.offset >= (sizes.get(evidence.file) ?? 0)) {
-        issues.push({ severity: "error", feature: feature.id, message: `Evidence offset is past the end of ${evidence.file}` });
+    for (const { file, line, column, offset } of feature.evidence) {
+      const add = (message: string): void => void issues.push({ severity: "error", feature: feature.id, message });
+      if (column !== undefined && line === undefined) add(`Evidence gives a column without a line: ${file}`);
+      if (!present.has(file)) add(`Evidence file is not in the target: ${file}`);
+      else if (line !== undefined || offset !== undefined) {
+        const list = pointers.get(file) ?? [];
+        list.push({ feature: feature.id, line, column, offset });
+        pointers.set(file, list);
       }
     }
   }
   const passages = new Map<string, Set<string | null>>();
+  let total = 0;
+  let solo = false;
   for (const { feature, value } of strings(ledger)) {
-    const words = value.toLowerCase().match(WORD) ?? [];
-    for (let index = 0; index + run <= words.length; index += 1) {
-      const key = words.slice(index, index + run).join(" ");
+    const window: string[] = [];
+    for (const word of words(value)) {
+      if (total === MAX_PASSAGE_WORDS) {
+        limitations.push(`Only the first ${MAX_PASSAGE_WORDS} words of the ledger were checked for copied passages.`);
+        total += 1;
+      }
+      if (total > MAX_PASSAGE_WORDS) break;
+      total += 1;
+      solo ||= SOLO_CHARACTER.test(word);
+      window.push(word);
+      if (window.length > run) window.shift();
+      if (window.length < run) continue;
+      const key = window.join(" ");
       passages.set(key, (passages.get(key) ?? new Set()).add(feature));
     }
   }
+  if (solo) limitations.push(`In scripts written without spaces between words, such as Chinese, Japanese and Thai, each character counts as a word, so a copied passage there is ${run} characters.`);
   const copied = new Map<string | null, string>();
+  const searching = passages.size > 0;
+  const skipped: string[] = [];
+  const unread: string[] = [];
   for (const { path: file } of source.files) {
-    if (!/\.(?:js|mjs|cjs|css|html|json|txt|md)$/i.test(file)) continue;
-    const text = await source.readText(file);
     const wanted = pointers.get(file);
-    if (wanted) {
-      const locate = lineIndex(text);
-      const lines = locate(text.length).line;
-      const ends = text.split("\n");
-      for (const { feature, line, column } of wanted) {
-        const length = ends[line - 1]?.length;
-        if (line > lines || (column !== undefined && column > (length ?? 0) + 1)) issues.push({ severity: "error", feature, message: `Evidence position does not exist: ${file}:${line}${column === undefined ? "" : `:${column}`}` });
-      }
+    const search = searching && SEARCHED.test(file);
+    if (searching && !search) skipped.push(file);
+    if (!wanted && !search) continue;
+    let bytes: Buffer;
+    try {
+      bytes = await source.read(file);
+    } catch (error) {
+      unread.push(`${file} (${errorMessage(error)})`);
+      continue;
     }
-    if (passages.size === 0) continue;
+    if (wanted) for (const issue of checkPositions(file, bytes, wanted)) issues.push(issue);
+    if (!search) continue;
+    let text = bytes.toString("utf8");
+    if (/\.(?:js|mjs|cjs|html)$/i.test(file)) text = text.replaceAll("\\'", "'");
     const window: string[] = [];
-    for (const match of text.toLowerCase().matchAll(WORD)) {
-      window.push(match[0]);
+    for (const word of words(text)) {
+      window.push(word);
       if (window.length > run) window.shift();
       if (window.length < run) continue;
-      const features = passages.get(window.join(" "));
-      if (features) for (const feature of features) copied.set(feature, file);
+      const key = window.join(" ");
+      const features = passages.get(key);
+      if (!features) continue;
+      for (const feature of features) copied.set(feature, file);
+      // Every feature holding this passage is now reported.
+      passages.delete(key);
     }
   }
+  if (skipped.length > 0) limitations.push(`Copied passages were not searched for in ${skipped.length} files of types that are not read: ${some(skipped)}.`);
+  if (unread.length > 0) limitations.push(`${unread.length} files could not be read, so nothing in them was checked: ${some(unread)}.`);
   for (const [feature, file] of copied) issues.push({ severity: "error", feature, message: `Repeats ${run} or more consecutive words found in ${file}; describe it in your own words` });
   return issues;
 }

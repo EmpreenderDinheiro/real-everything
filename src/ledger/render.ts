@@ -3,12 +3,26 @@ import type { ParityReport } from "./parity.ts";
 
 /** Ledger text may quote labels from an untrusted application, so it must not become markup. */
 function escape(text: string): string {
-  return text.replace(/\s+/g, " ").replace(/[\\`*_[\]<>|]/g, "\\$&");
+  return (
+    text
+      .replace(/\s+/g, " ")
+      .trim()
+      .replace(/[\\`*_[\]<>|~]/g, "\\$&")
+      // Markers that only mean something at the start of a line: headings, lists, underlines.
+      .replace(/^(?=[#+=-])/, "\\")
+      .replace(/^(\d{1,9})(?=[.)](?: |$))/, "$1\\")
+      // GitHub turns bare addresses into links.
+      .replace(/(https?):\/\//gi, "$1\\://")
+      .replace(/(www)\./gi, "$1\\.")
+  );
 }
 
 function code(text: string): string {
-  const fence = text.includes("`") ? "``" : "`";
-  return `${fence}${text.replace(/\s+/g, " ").replaceAll("|", "\\|")}${fence}`;
+  const longest = (text.match(/`+/g) ?? []).reduce((most, ticks) => Math.max(most, ticks.length), 0);
+  const fence = "`".repeat(longest + 1);
+  // The padding keeps a backtick at either end apart from the fence; Markdown strips it again.
+  const pad = longest > 0 ? " " : "";
+  return `${fence}${pad}${text.replace(/\s+/g, " ").replaceAll("|", "\\|")}${pad}${fence}`;
 }
 
 function list(title: string, items: readonly string[]): string {
@@ -61,12 +75,12 @@ export function renderLedger(ledger: Ledger): string {
 }
 
 export function renderParity(report: ParityReport): string {
-  const table = (header: string, rows: readonly { label: string; total: number; covered: number; coverage: number }[]): string =>
+  const table = (header: string, rows: readonly { label: string; total: number; covered: number; coverage: number | null }[]): string =>
     `| ${header} | Covered | Total | % |\n| --- | ---: | ---: | ---: |\n${rows.map((row) => `| ${escape(row.label)} | ${row.covered} | ${row.total} | ${row.coverage} |`).join("\n")}\n`;
   const open = report.rows.filter((row) => row.state !== "covered");
   return `${[
     `# Parity: ${escape(report.target.name)} ${escape(report.target.version)} against ${escape(report.reference.name)} ${escape(report.reference.version)}\n`,
-    `**${report.coverage}% covered.** ${Object.entries(report.totals).map(([state, total]) => `${total} ${state}`).join(", ")}.\n`,
+    `**${report.coverage === null ? "Nothing to cover" : `${report.coverage}% covered`}.** ${Object.entries(report.totals).map(([state, total]) => `${total} ${state}`).join(", ")}.\n`,
     table("Area", report.byArea.map((row) => ({ ...row, label: row.name }))),
     table("Priority", report.byPriority.map((row) => ({ ...row, label: row.priority }))),
     open.length === 0 ? "" : `## Not covered\n\n| Feature | Priority | State | Claimed by | Look at |\n| --- | --- | --- | --- | --- |\n${open.map((row) => `| ${escape(row.title)} (${code(row.id)}) | ${row.priority ?? ""} | ${row.state} | ${row.by.map(code).join(", ")} | ${row.suggestions.map(code).join(", ")} |`).join("\n")}\n`,
