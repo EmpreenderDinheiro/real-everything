@@ -30,12 +30,16 @@ class TreeTransport extends StdioClientTransport {
 
   override close(): Promise<void> {
     this.closing ??= (async () => {
-      const { pid } = this;
-      // The tree is found through its parent, so this has to happen while the parent is still there.
-      if (pid !== null) {
+      const child = (this as unknown as { _process?: ChildProcess })._process;
+      // The tree is found through its parent, so this has to happen while the parent is still there. Once it has
+      // ended, its number may belong to another program.
+      if (child?.pid !== undefined && child.exitCode === null && child.signalCode === null) {
         const taskkill = path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "taskkill.exe");
-        await new Promise<void>((done) => execFile(taskkill, ["/T", "/F", "/PID", String(pid)], { windowsHide: true }, () => done()));
+        const { pid } = child;
+        await new Promise<void>((done) => execFile(taskkill, ["/T", "/F", "/PID", String(pid)], { windowsHide: true, timeout: 10_000 }, () => done()));
       }
+      // A server that outlives its wrapper holds the other end, which would keep this process from ending.
+      child?.stdout?.destroy();
       await super.close();
     })();
     return this.closing;

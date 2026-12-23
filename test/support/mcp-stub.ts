@@ -24,6 +24,8 @@ if (mode === "silent") {
       const content = (parts: unknown[], extra: object = {}): void => send(id, { content: parts, ...extra });
       const text = (value: string): { type: string; text: string } => ({ type: "text", text: value });
       if (params.name === "structured") content([], { structuredContent: { functions: ["main"] } });
+      else if (params.name === "both") content([text('{ "functions": ["main"] }')], { structuredContent: { functions: ["main"] } });
+      else if (params.name === "both-different") content([text("1 function found")], { structuredContent: { functions: ["main"] } });
       else if (params.name === "resource") content([{ type: "resource", resource: { uri: "stub:1", text: "from a resource" } }]);
       else if (params.name === "image") content([{ type: "image", data: "AA==", mimeType: "image/png" }]);
       else if (params.name === "fail") content([text(`${"x".repeat(480)} ghp_${"a1B2".repeat(9)}`)], { isError: true });

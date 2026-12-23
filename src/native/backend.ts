@@ -1,5 +1,6 @@
 import { readFile } from "node:fs/promises";
 import path from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { z } from "zod";
 import { redact } from "../core/redact.ts";
@@ -39,12 +40,12 @@ const argument = z.union([z.string(), z.number(), z.boolean()]);
 const toolCall = z.strictObject({ tool: z.string().min(1), arguments: z.record(z.string(), argument).default({}) });
 
 /** A bare or relative name is looked up from the current directory, which may be the folder under analysis. */
-const absoluteProgram = (command: string): boolean => path.isAbsolute(command) && (process.platform !== "win32" || /^(?:[a-z]:|[\\/]{2})/i.test(command));
+const absolutePath = (command: string): boolean => path.isAbsolute(command) && (process.platform !== "win32" || /^(?:[a-z]:|[\\/]{2})/i.test(command));
 
 const backendSchema = z.strictObject({
   id: z.string().regex(/^[a-z0-9][a-z0-9-]*$/),
   kind: z.literal("mcp-stdio"),
-  command: z.string().refine(absoluteProgram, "must be an absolute path"),
+  command: z.string().refine(absolutePath, "must be an absolute path"),
   args: z.array(z.string()).default([]),
   env: z.record(z.string(), z.string()).optional(),
   timeoutMs: z.int().min(1000).max(3_600_000).default(120_000),
@@ -61,6 +62,7 @@ export type McpBackendConfig = z.output<typeof backendSchema>;
 const MAX_ANSWER = 4 * 1024 * 1024;
 const MAX_TOOL_PAGES = 20;
 const MAX_RUNNING = 2;
+const MAX_STOP_MS = 15_000;
 
 let running = 0;
 const waiting: (() => void)[] = [];
@@ -75,6 +77,22 @@ async function inTurn<T>(run: () => Promise<T>): Promise<T> {
     const next = waiting.shift();
     if (next) next();
     else running -= 1;
+  }
+}
+
+/**
+ * The protocol client has time-outs of its own, but waits without one for a program that ended while it was being
+ * written to. The timer also keeps this process alive until there is an answer.
+ */
+async function within<T>(limit: number, work: Promise<T>): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  const late = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`no answer within ${limit} ms`)), limit);
+  });
+  try {
+    return await Promise.race([work, late]);
+  } finally {
+    clearTimeout(timer);
   }
 }
 
@@ -114,6 +132,14 @@ interface Part {
   resource?: { text?: unknown };
 }
 
+function sameData(texts: readonly string[], structured: unknown): boolean {
+  try {
+    return isDeepStrictEqual(JSON.parse(texts.join("\n")), structured);
+  } catch {
+    return false;
+  }
+}
+
 function read(content: unknown, structured: unknown): Answer {
   const texts: string[] = [];
   const hidden = new Set<string>();
@@ -122,9 +148,12 @@ function read(content: unknown, structured: unknown): Answer {
     if (typeof text === "string") texts.push(text);
     else hidden.add(part.type);
   }
-  // Servers that send both put the same data in the text.
-  if (texts.length === 0 && structured !== undefined) texts.push(JSON.stringify(structured));
   const limitations = hidden.size > 0 ? [`The back end also sent content that cannot be shown here: ${[...hidden].join(", ")}.`] : [];
+  // Servers that send both are meant to put the same data in the text, but not all do.
+  if (structured !== undefined) {
+    if (texts.length === 0) texts.push(JSON.stringify(structured));
+    else if (!sameData(texts, structured)) limitations.push("The back end also sent structured data that is not the same as its text; only the text is shown.");
+  }
   if (texts.length === 0) limitations.push("The back end sent no text.");
   return { text: texts.join("\n"), limitations };
 }
@@ -135,16 +164,19 @@ export function mcpBackend(config: McpBackendConfig, cwd: string): NativeBackend
     inTurn(async () => {
       const client = new Client({ name: "real-everything", version: VERSION });
       const transport = programTransport({ command: config.command, args: config.args, cwd, env: config.env });
-      try {
+      const ask = async (): Promise<T> => {
         await client.connect(transport, { timeout: config.timeoutMs });
-        return await use(client);
+        return use(client);
+      };
+      try {
+        return await within(config.timeoutMs, ask());
       } catch (error) {
         if (error instanceof RevError) throw error;
         throw new RevError("backend_failed", `Back end ${config.id} failed: ${errorMessage(error)}`);
       } finally {
-        await client.close().catch(() => {});
+        await within(MAX_STOP_MS, client.close()).catch(() => {});
         // The client forgets a transport whose program ended, but that program may have left others running.
-        await transport.close().catch(() => {});
+        await within(MAX_STOP_MS, transport.close()).catch(() => {});
       }
     });
   return {
@@ -185,7 +217,7 @@ export function mcpBackend(config: McpBackendConfig, cwd: string): NativeBackend
  */
 export async function loadBackends(file: string | undefined): Promise<NativeBackend[]> {
   if (!file) return [];
-  if (!path.isAbsolute(file)) throw new RevError("bad_config", `The back end configuration must be given as an absolute path: ${file}`);
+  if (!absolutePath(file)) throw new RevError("bad_config", `The back end configuration must be given as an absolute path: ${file}`);
   let parsed: unknown;
   try {
     parsed = JSON.parse(await readFile(file, "utf8"));
