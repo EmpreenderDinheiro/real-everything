@@ -264,6 +264,27 @@ test("chains that lead nowhere are given up, for one value and for all of them",
   const started = Date.now();
   const { data, limitations } = await tokens(t, { "a.css": css(1500) });
   assert.ok(Date.now() - started < 15_000, `${Date.now() - started} ms`);
-  assert.ok(limitations.some((line) => line.startsWith("1500 declarations use a var()") && line.includes("too long to follow")));
+  assert.ok(limitations.some((line) => /^15\d\d declarations have a value .* too long to follow/.test(line)));
   assert.match(JSON.stringify(data), /"value":"4px","count":1/);
+});
+
+test("a value given up at a limit is counted, and its fallback is not taken for it", async (t) => {
+  const chain = (length: number, end: string, extra = "") => `${Array.from({ length }, (_, index) => `--c${index}:var(--c${index + 1}${extra})`).join(";")};--c${length}:${end}`;
+  const long = Array.from({ length: 14 }, (_, index) => `0 ${index}px ${index}px 1px rgb(0 0 0 / 0.${index + 10})`).join(",");
+  const cases = [
+    `:root{${chain(8, "4px", `,${" a".repeat(1900)}`)}}.a{gap:var(--c0,9px)}`,
+    `:root{${chain(40, "4px")}}.a{gap:var(--c0,9px)}`,
+    `:root{--s:${long}}.a{box-shadow:var(--s, 0 0 9px red)}`,
+    `:root{${chain(40, "4px")}}.a{padding:var(--c0) var(--tw-p)}`,
+  ];
+  const results = await Promise.all(cases.map((css) => tokens(t, { "a.css": css })));
+  for (const { data, limitations } of results) {
+    assert.deepEqual([...data.spacing, ...data.shadows], []);
+    assert.ok(limitations.some((line) => line.includes("too long to follow")));
+    assert.ok(!limitations.some((line) => line.includes("with no value in their rule")));
+  }
+  // A missing name and a cycle do take the fallback.
+  const { data, limitations } = await tokens(t, { "a.css": ":root{--x:var(--y);--y:var(--x)}.a{gap:var(--x,9px)}.b{gap:var(--none,9px)}" });
+  assert.equal(data.spacing.find((row: any) => row.value === "9px").count, 2);
+  assert.ok(!limitations.some((line) => line.includes("too long to follow")));
 });
