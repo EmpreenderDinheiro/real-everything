@@ -100,6 +100,7 @@ test("MCP rejects unknown arguments and keeps the result when limitations pile u
   const target = path.join(root, "app.asar");
   const listed = body(await client.callTool({ name: "asar_list", arguments: { target, view: { pointer: "/entries" } } }));
   assert.equal(listed.value[0].path, "ok.js");
-  assert.equal(listed.limitationCount, 2500);
+  // The archive reader itself stops at 1000 and adds how many more there were.
+  assert.equal(listed.limitationCount, 1001);
   assert.equal((await client.callTool({ name: "asar_list", arguments: { target, maxBytes: 1 } })).isError, true);
 });

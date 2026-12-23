@@ -12,6 +12,8 @@ export interface Binding {
   declaration: Node;
   /** The value the binding holds when it is only ever given one; null when unknown or reassigned. */
   value: Node | null;
+  /** Where `value` is written: names inside it are looked up from here, not from the declaration. */
+  valueScope: Scope;
   /** True once the binding may hold something that `value` does not describe. */
   uncertain: boolean;
   /** True when some code assigns to a property of the object it holds. */
@@ -99,20 +101,47 @@ function* patternNames(pattern: Pattern, path: string[] | null = []): Generator<
   }
 }
 
+/** Every property a pattern writes to: `[a.b, c.d] = x` writes a.b and c.d. */
+function* patternMembers(pattern: Pattern): Generator<Node & { type: "MemberExpression" }> {
+  switch (pattern.type) {
+    case "MemberExpression":
+      yield pattern;
+      break;
+    case "AssignmentPattern":
+      yield* patternMembers(pattern.left);
+      break;
+    case "RestElement":
+      yield* patternMembers(pattern.argument);
+      break;
+    case "ArrayPattern":
+      for (const element of pattern.elements) if (element) yield* patternMembers(element);
+      break;
+    case "ObjectPattern":
+      for (const property of pattern.properties) yield* patternMembers(property.type === "RestElement" ? property.argument : property.value);
+      break;
+  }
+}
+
+/** Built-in functions that write to their first argument. */
+function changesArgument(callee: Node): boolean {
+  if (callee.type !== "MemberExpression" || callee.object.type !== "Identifier" || callee.property.type !== "Identifier") return false;
+  return /^(?:Object|Reflect)$/.test(callee.object.name) && /^(?:assign|defineProperty|defineProperties|set|setPrototypeOf|deleteProperty)$/.test(callee.property.name);
+}
+
 /** Builds lexical scopes and finds the single value of each binding, so minified names resolve to what they stand for. */
 export function buildScopes(ast: Program): ScopeTree {
   const root = new Scope(ast, null, true);
   const byNode = new Map<Node, Scope>([[ast, root]]);
-  const assignments: { name: string; value: Node | null; path: string[]; scope: Scope }[] = [];
+  const assignments: { name: string; value: Node | null; path: string[]; scope: Scope; valueScope: Scope }[] = [];
 
   const declare = (scope: Scope, declaration: Node & { name: string }, kind: BindingKind, value: Node | null, extra: Partial<Binding> = {}): void => {
     const existing = scope.bindings.get(declaration.name);
     if (existing) {
       // A redeclaration without a value, `var x`, changes nothing; any other is an assignment.
-      if (value || extra.uncertain) assignments.push({ name: declaration.name, value: extra.uncertain ? null : value, path: extra.path ?? [], scope });
+      if (value || extra.uncertain) assignments.push({ name: declaration.name, value: extra.uncertain ? null : value, path: extra.path ?? [], scope, valueScope: extra.valueScope ?? scope });
       return;
     }
-    scope.bindings.set(declaration.name, { name: declaration.name, kind, declaration, value, uncertain: false, mutated: false, path: [], parameter: null, imported: null, scope, ...extra });
+    scope.bindings.set(declaration.name, { name: declaration.name, kind, declaration, value, valueScope: scope, uncertain: false, mutated: false, path: [], parameter: null, imported: null, scope, ...extra });
   };
   const functionScope = (scope: Scope): Scope => {
     let current = scope;
@@ -153,7 +182,7 @@ export function buildScopes(ast: Program): ScopeTree {
           for (const { node: name, path } of patternNames(item.id)) {
             // Without an initialiser the name is empty, unless a for-in or for-of loop fills it.
             const uncertain = path === null || (!item.init && loops.has(node));
-            declare(target, name, kind, uncertain ? null : (item.init ?? null), { path: path ?? [], uncertain });
+            declare(target, name, kind, uncertain ? null : (item.init ?? null), { path: path ?? [], uncertain, valueScope: scope });
           }
         }
         break;
@@ -175,19 +204,27 @@ export function buildScopes(ast: Program): ScopeTree {
         break;
       case "AssignmentExpression":
         recordAssignment(node, scope);
-        recordMutation(node.left, scope);
+        for (const member of patternMembers(node.left)) recordMutation(member, scope);
         break;
+      case "CallExpression": {
+        const [first] = node.arguments;
+        if (first && changesArgument(node.callee)) mutations.push(...(first.type === "Identifier" ? [{ name: first.name, scope }] : []));
+        break;
+      }
       case "UnaryExpression":
         if (node.operator === "delete") recordMutation(node.argument, scope);
         break;
       case "UpdateExpression":
         recordMutation(node.argument, scope);
-        if (node.argument.type === "Identifier") assignments.push({ name: node.argument.name, value: null, path: [], scope });
+        if (node.argument.type === "Identifier") assignments.push({ name: node.argument.name, value: null, path: [], scope, valueScope: scope });
         break;
       case "ForInStatement":
       case "ForOfStatement":
         if (node.left.type === "VariableDeclaration") loops.add(node.left);
-        else for (const { node: name } of patternNames(node.left)) assignments.push({ name: name.name, value: null, path: [], scope });
+        else {
+          for (const { node: name } of patternNames(node.left)) assignments.push({ name: name.name, value: null, path: [], scope, valueScope: scope });
+          for (const member of patternMembers(node.left)) recordMutation(member, scope);
+        }
         break;
     }
     if (isFunctionNode(node)) {
@@ -203,14 +240,14 @@ export function buildScopes(ast: Program): ScopeTree {
 
   function recordAssignment(node: AssignmentExpression, scope: Scope): void {
     if (node.left.type === "Identifier") {
-      assignments.push({ name: node.left.name, value: node.operator === "=" ? node.right : null, path: [], scope });
+      assignments.push({ name: node.left.name, value: node.operator === "=" ? node.right : null, path: [], scope, valueScope: scope });
     } else if (node.left.type !== "MemberExpression") {
-      for (const { node: name, path } of patternNames(node.left)) assignments.push({ name: name.name, value: path ? node.right : null, path: path ?? [], scope });
+      for (const { node: name, path } of patternNames(node.left)) assignments.push({ name: name.name, value: path ? node.right : null, path: path ?? [], scope, valueScope: scope });
     }
   }
 
   // Bundlers often declare first and assign inside an initialiser; exactly one assignment still means one value.
-  for (const { name, value, path, scope } of assignments) {
+  for (const { name, value, path, scope, valueScope } of assignments) {
     const binding = scope.lookup(name);
     if (!binding || binding.uncertain) continue;
     if (value === null || binding.value !== null || binding.imported) {
@@ -219,6 +256,7 @@ export function buildScopes(ast: Program): ScopeTree {
       binding.path = [];
     } else {
       binding.value = value;
+      binding.valueScope = valueScope;
       binding.path = path;
     }
   }
