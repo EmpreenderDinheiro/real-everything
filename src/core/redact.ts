@@ -3,26 +3,42 @@
  */
 const SECRET_PATTERNS: readonly RegExp[] = [
   /-----BEGIN [A-Z ]{0,40}PRIVATE KEY(?: BLOCK)?-----[\s\S]*?(?:-----END [A-Z ]{0,40}PRIVATE KEY(?: BLOCK)?-----|$)/g,
-  // The lookbehinds start each match only at the front of a run, which keeps hostile input linear.
-  /(?<![\w-])eyJ[\w-]{8,4096}\.[\w-]{8,8192}(?:\.[\w-]{0,2048})?/g,
-  /(?<![\w-])(?:sk|pk|rk)[-_](?:live|test|proj|ant)?[-_]?[A-Za-z0-9_-]{16,}/g,
-  /(?<!\w)gh[pousr]_[A-Za-z0-9]{20,}/g,
-  /(?<!\w)github_pat_\w{20,}/g,
-  /(?<![\w-])xox[abeoprs]-[A-Za-z0-9-]{10,}/g,
-  /(?<!\w)(?:AKIA|ASIA)[A-Z0-9]{16}(?!\w)/g,
-  /(?<![\w-])AIza[\w-]{30,}/g,
-  /(?<![\w-])ya29\.[\w-]{20,}/g,
-  /(?<!\w)phc_[A-Za-z0-9]{20,}/g,
-  /(?<!\w)npm_[A-Za-z0-9]{30,}/g,
+  // Each of these consumes the whole run it starts in, so hostile input stays linear.
+  /(?<![A-Za-z0-9])(?:sk|pk|rk)[-_](?:live|test|proj|ant)?[-_]?[A-Za-z0-9_-]{16,}/g,
+  /(?<![A-Za-z0-9])gh[pousr]_[A-Za-z0-9]{20,}/g,
+  /(?<![A-Za-z0-9])github_pat_\w{20,}/g,
+  /(?<![A-Za-z0-9])xox[abeoprs]-[A-Za-z0-9-]{10,}/g,
+  /(?<![A-Za-z0-9])(?:AKIA|ASIA)[A-Z0-9]{16}(?![A-Za-z0-9])/g,
+  /(?<![A-Za-z0-9])AIza[\w-]{30,}/g,
+  /(?<![A-Za-z0-9])ya29\.[\w-]{20,}/g,
+  /(?<![A-Za-z0-9])phc_[A-Za-z0-9]{20,}/g,
+  /(?<![A-Za-z0-9])npm_[A-Za-z0-9]{30,}/g,
 ];
-const URL_CREDENTIALS = /:\/\/[^\s/@:]{0,256}:?[^\s/@]{0,512}@/g;
+const URL_CREDENTIALS = /:\/\/[^\s/?#"`<>]*@/g;
 const SECRET_NAME = "(?:api[_-]?key|access[_-]?key|secret|token|passw(?:or)?d|passwd|authorization|credentials?)";
 const SECRET_ASSIGNMENT = new RegExp(`(${SECRET_NAME}["']?\\s{0,8}[:=]\\s{0,8}["']?(?:(?:bearer|basic)\\s{1,8})?)(?!\\s|\\[redacted\\])[^\\s"'&,;]{8,}`, "gi");
 
 export const REDACTED = "[redacted]";
 
+/** Tokens of two or three dotted parts. Found by hand, because a pattern for them backtracks over long runs. */
+function redactJwt(run: string): string {
+  const parts = run.split(".");
+  const result: string[] = [];
+  for (let index = 0; index < parts.length; index += 1) {
+    const part = parts[index] as string;
+    const start = part.search(/(?<![A-Za-z0-9])eyJ/);
+    if (start < 0 || part.length - start < 11 || (parts[index + 1]?.length ?? 0) < 8) {
+      result.push(part);
+      continue;
+    }
+    result.push(part.slice(0, start) + REDACTED);
+    index += 2;
+  }
+  return result.join(".");
+}
+
 export function redact(text: string): string {
-  let result = text;
+  let result = text.includes("eyJ") ? text.replace(/[\w.-]+/g, (run) => (run.includes("eyJ") ? redactJwt(run) : run)) : text;
   for (const pattern of SECRET_PATTERNS) result = result.replace(pattern, REDACTED);
   return result.replace(URL_CREDENTIALS, `://${REDACTED}@`).replace(SECRET_ASSIGNMENT, `$1${REDACTED}`);
 }
