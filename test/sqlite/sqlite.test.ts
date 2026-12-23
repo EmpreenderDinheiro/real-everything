@@ -197,7 +197,7 @@ test("a large migration object is read once", async (t) => {
 test("a virtual table is not connected, so its content view is not compiled", async (t) => {
   const file = path.join(await tempDir(t), "fts.db");
   const database = new DatabaseSync(file);
-  database.exec('CREATE TABLE t (a); CREATE VIEW deep AS SELECT a FROM t; CREATE VIRTUAL TABLE search USING fts4(content="deep", a)');
+  database.exec('CREATE TABLE t (a); CREATE VIEW deep AS SELECT a FROM t; CREATE VIRTUAL TABLE search USING fts4(content="deep"); CREATE VIRTUAL TABLE plain USING fts4(a)');
   // The view is made expensive afterwards, so that only the operation could pay for it.
   database.exec("DROP VIEW deep; CREATE VIEW v0 AS SELECT a FROM t");
   for (let i = 0; i < 14; i += 1) database.exec(`CREATE VIEW v${i + 1} AS SELECT x.a a FROM v${i} x, v${i} y`);
@@ -206,6 +206,7 @@ test("a virtual table is not connected, so its content view is not compiled", as
   const started = Date.now();
   const { data } = (await sqliteSchema.run({ target: file }, context)) as Result;
   assert.ok(Date.now() - started < 3000, `${Date.now() - started} ms`);
-  const table = data.tables.find((row: any) => row.name === "search");
-  assert.deepEqual([table.kind, table.module, table.columns, table.indexes], ["virtual", "fts4", [{ name: "a", type: "" }], []]);
+  const table = new Map<string, any>(data.tables.map((row: any) => [row.name, row]));
+  assert.deepEqual([table.get("search").kind, table.get("search").module, table.get("search").columns], ["virtual", "fts4", []]);
+  assert.deepEqual([table.get("plain").columns, table.get("plain").indexes], [[{ name: "a", type: "" }], []]);
 });
