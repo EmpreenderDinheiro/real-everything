@@ -243,3 +243,27 @@ test("long conditions that differ only at the end stay apart", async (t) => {
   assert.equal(data.colors.find((c: any) => c.value === "#111111").count, 1);
   assert.equal(data.colors.find((c: any) => c.value === "#222222").count, 0);
 });
+
+test("conditions that differ after a long start or at a deep level stay apart", async (t) => {
+  const long = `(min-width: ${"9".repeat(300)}px)`;
+  const deep = "@media (min-width: 1px){".repeat(8);
+  const block = (value: string) => `{:root{--g:${value}}.a{gap:var(--g)}}`;
+  const [cut, nested] = await Promise.all([
+    tokens(t, { "a.css": `@media ${long} and (p1)${block("1px")}@media ${long} and (p2)${block("2px")}` }),
+    tokens(t, { "a.css": `${deep}@media (p1)${block("1px")}@media (p2){@media (p3)${block("2px")}@media (p4)${block("3px")}}${"}".repeat(8)}` }),
+  ]);
+  const gaps = (data: any) => JSON.stringify(data).match(/"value":"[123]px","count":\d+/g)?.sort();
+  assert.deepEqual(gaps(cut.data), ['"value":"1px","count":1', '"value":"2px","count":1']);
+  assert.deepEqual(gaps(nested.data), ['"value":"1px","count":1', '"value":"2px","count":1', '"value":"3px","count":1']);
+});
+
+test("chains that lead nowhere are given up, for one value and for all of them", async (t) => {
+  const filler = " a".repeat(1900);
+  const chain = Array.from({ length: 12 }, (_, index) => `--c${index}:var(--c${index + 1},var(--c${index + 1}))${filler}`).join(";");
+  const css = (rules: number) => `:root{${chain};--ok:4px}${".a{--z:1;gap:var(--c0)}".repeat(rules)}.b{gap:var(--ok)}`;
+  const started = Date.now();
+  const { data, limitations } = await tokens(t, { "a.css": css(1500) });
+  assert.ok(Date.now() - started < 15_000, `${Date.now() - started} ms`);
+  assert.ok(limitations.some((line) => line.startsWith("1500 declarations use a var()") && line.includes("too long to follow")));
+  assert.match(JSON.stringify(data), /"value":"4px","count":1/);
+});

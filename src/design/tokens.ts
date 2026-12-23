@@ -159,12 +159,14 @@ function levelInside(outer: Level, node: postcss.Container | postcss.Document): 
     // The outermost colour scheme is the one that counts.
     if (scheme) return outer.place.scheme === "" ? { ...outer, place: { ...outer.place, scheme } } : outer;
     const conditional = (/^(?:media|container)$/i.test(at.name) && !/^\s*(?:screen|all)\s*$/i.test(at.params)) || (/^supports$/i.test(at.name) && /(?:^|[\s(])not[\s(]/i.test(at.params));
-    if (!conditional || outer.conditions > MAX_CONDITIONS) return outer;
-    const next = outer.conditions === MAX_CONDITIONS ? "…" : `@${at.name.toLowerCase()} ${at.params.slice(0, 200)}`;
-    const join = (before: string): string => (before === "" ? next : `${before} ${next}`);
-    let condition = join(outer.place.condition);
+    if (!conditional) return outer;
+    const join = (before: string, next: string): string => (before === "" ? next : `${before} ${next}`);
+    const name = `@${at.name.toLowerCase()}`;
+    // Only the label is cut. The key covers all of every condition, so that two that differ anywhere stay apart.
+    let { condition } = outer.place;
+    if (outer.conditions <= MAX_CONDITIONS) condition = join(condition, outer.conditions === MAX_CONDITIONS ? "…" : `${name} ${at.params.slice(0, MAX_CONDITION)}`);
     if (condition.length > MAX_CONDITION) condition = `${condition.slice(0, MAX_CONDITION)}…`;
-    let conditionKey = join(outer.place.conditionKey);
+    let conditionKey = join(outer.place.conditionKey, `${name} ${at.params}`);
     if (conditionKey.length > MAX_CONDITION) conditionKey = createHash("sha256").update(conditionKey).digest("base64");
     return { ...outer, conditions: outer.conditions + 1, place: { ...outer.place, condition, conditionKey } };
   }
@@ -207,17 +209,25 @@ function tablesFor(place: Place): string[] {
 
 /* ---- var() ---- */
 
-/** Follows var() chains. A visited set stops cycles and a step budget stops exponential expansion. */
+/** Characters of var() text that may be read for one value, and for all values together. */
+const MAX_VALUE_TEXT = 20_000;
+const MAX_TOTAL_TEXT = 200_000_000;
+/** What starting to parse a text costs, however short it is. */
+const STEP_COST = 100;
+
+/** Follows var() chains. A visited set stops cycles, and budgets stop exponential expansion and hopeless chains. */
 export function resolver(): (value: string, context: Context) => string | null {
   const memo = new Map<string, string>();
   /** Whole values, failures included, so a hopeless chain used by many rules is followed once. */
   const results = new Map<string, string | null>();
+  let total = MAX_TOTAL_TEXT;
   const resolve = (value: string, context: Context): string | null => {
     let budget = 200;
+    let characters = MAX_VALUE_TEXT;
     const visiting = new Set<string>();
     const expand = (text: string): string | null => {
       if (!text.includes("var(")) return text.length > MAX_VALUE ? null : text;
-      if (text.length > 4000 || budget-- <= 0) return null;
+      if (text.length > 4000 || budget-- <= 0 || (characters -= text.length) < 0 || (total -= text.length + STEP_COST) < 0) return null;
       const parsed = valueParser(text);
       let failed = false;
       parsed.walk((node) => {
@@ -720,7 +730,7 @@ export const designTokens = defineOperation({
 
       if (all.length > selected.length) limitations.push(`${all.length - selected.length} stylesheets or pages under node_modules were not read; set include_node_modules to read them.`);
       if (files.length === 0) limitations.push("No CSS files or style blocks in the target.");
-      if (measures.unresolved > 0) limitations.push(`${measures.unresolved} declarations use a var() with no value in their rule, theme or :root, or in a cycle, and were not measured.`);
+      if (measures.unresolved > 0) limitations.push(`${measures.unresolved} declarations use a var() with no value in their rule, theme or :root, in a cycle, or in a chain that is too long to follow, and were not measured.`);
       if (measures.longCalc > 0) limitations.push(`${measures.longCalc} computed lengths are too long to report and were not measured.`);
       if (firstThemeOnly > 0) limitations.push(`${firstThemeOnly} declarations under lists of themes are recorded under the first theme only: copies for the others stop at ${MAX_THEME_COPIES}.`);
       if (unlisted > 0) limitations.push(`customProperties stops at ${MAX_PROPERTY_ROWS} rows: ${unlisted} further definitions are left out, of it and of the colour definition counts.`);
