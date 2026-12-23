@@ -17,7 +17,7 @@ export interface Binding {
   /** True once the binding may hold something that `value` does not describe. */
   uncertain: boolean;
   /** Other names whose object it has held at some time. */
-  aliases: { name: string; scope: Scope }[];
+  aliases: Held[];
   /** True when some code assigns to a property of the object it holds. */
   mutated: boolean;
   /** Property path from `value` for destructured bindings: `const { app: { on } } = x` gives ["app", "on"]. */
@@ -28,13 +28,19 @@ export interface Binding {
   scope: Scope;
 }
 
-/** Names whose object an expression may evaluate to: `a`, `b || {}`, `c = a`, `test ? a : b`, `(0, a)`. */
-function heldNames(value: Node | null): string[] {
-  const names: string[] = [];
+/** Names whose object an expression may evaluate to, and where they are looked up. Shared by every binding of a pattern. */
+export interface Held {
+  names: ReadonlySet<string>;
+  scope: Scope;
+}
+
+/** `a`, `b || {}`, `c = a`, `test ? a : b` and `(0, a)` may all evaluate to the object of `a`. */
+function heldNames(value: Node): Set<string> {
+  const names = new Set<string>();
   const pending: (Node | null | undefined)[] = [value];
   while (pending.length > 0) {
     const node = pending.pop();
-    if (node?.type === "Identifier") names.push(node.name);
+    if (node?.type === "Identifier") names.add(node.name);
     else if (node?.type === "LogicalExpression") pending.push(node.left, node.right);
     else if (node?.type === "ConditionalExpression") pending.push(node.consequent, node.alternate);
     else if (node?.type === "AssignmentExpression") pending.push(node.right);
@@ -151,6 +157,16 @@ export function buildScopes(ast: Program): ScopeTree {
   const byNode = new Map<Node, Scope>([[ast, root]]);
   const assignments: { name: string; value: Node | null; path: string[]; scope: Scope; valueScope: Scope }[] = [];
 
+  const heldBy = new Map<Node, Held[]>();
+  const held = (value: Node | null, scope: Scope): Held[] => {
+    if (value === null) return [];
+    let found = heldBy.get(value);
+    if (!found) {
+      const names = heldNames(value);
+      heldBy.set(value, (found = names.size > 0 ? [{ names, scope }] : []));
+    }
+    return [...found];
+  };
   const declare = (scope: Scope, declaration: Node & { name: string }, kind: BindingKind, value: Node | null, extra: Partial<Binding> = {}): void => {
     const existing = scope.bindings.get(declaration.name);
     if (existing) {
@@ -158,7 +174,7 @@ export function buildScopes(ast: Program): ScopeTree {
       if (value || extra.uncertain) assignments.push({ name: declaration.name, value: extra.uncertain ? null : value, path: extra.path ?? [], scope, valueScope: extra.valueScope ?? scope });
       return;
     }
-    scope.bindings.set(declaration.name, { name: declaration.name, kind, declaration, value, valueScope: scope, uncertain: false, mutated: false, path: [], parameter: null, imported: null, scope, ...extra, aliases: heldNames(value).map((name) => ({ name, scope: extra.valueScope ?? scope })) });
+    scope.bindings.set(declaration.name, { name: declaration.name, kind, declaration, value, valueScope: scope, uncertain: false, mutated: false, path: [], parameter: null, imported: null, scope, ...extra, aliases: held(value, extra.valueScope ?? scope) });
   };
   const functionScope = (scope: Scope): Scope => {
     let current = scope;
@@ -267,7 +283,7 @@ export function buildScopes(ast: Program): ScopeTree {
   for (const { name, value, path, scope, valueScope } of assignments) {
     const binding = scope.lookup(name);
     if (!binding) continue;
-    for (const held of heldNames(value)) binding.aliases.push({ name: held, scope: valueScope });
+    binding.aliases.push(...held(value, valueScope));
     if (binding.uncertain) continue;
     if (value === null || binding.value !== null || binding.imported) {
       binding.uncertain = true;

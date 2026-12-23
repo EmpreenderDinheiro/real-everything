@@ -168,3 +168,10 @@ test("a table that any code writes to is not trusted", () => {
     assert.equal(lastText({ "main.js": 'import { K } from "./k.js"; f(K.open)', "k.js": table, "other.js": code }), null, write);
   }
 });
+
+test("a pattern shares the names its value may hold", () => {
+  const names = (prefix: string, count: number): string[] => Array.from({ length: count }, (_, index) => prefix + index);
+  const started = performance.now();
+  assert.deepEqual(argumentsOf(`const K={open:'a'}; var {${names("a", 8000).join()}}=K||${names("b", 2000).join("||")}; a7.x=1; f(K.open)`), [null]);
+  assert.ok(performance.now() - started < 3000);
+});
