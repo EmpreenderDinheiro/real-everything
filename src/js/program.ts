@@ -2,7 +2,7 @@ import path from "node:path";
 import type { AppSource } from "../core/source.ts";
 import { errorMessage } from "../core/types.ts";
 import { type Node, type ParsedFile, parseFile } from "./parse.ts";
-import { type Binding, type FunctionNode, type Scope, type ScopeTree, buildScopes, isFunctionNode } from "./scope.ts";
+import { type Binding, type Held, type FunctionNode, type Scope, type ScopeTree, buildScopes, isFunctionNode } from "./scope.ts";
 
 export interface Module extends ParsedFile {
   scopes: ScopeTree;
@@ -42,16 +42,22 @@ export class JsProgram {
       }
     }
     const seen = new Set<Binding>();
+    const followed = new Set<Held>();
     for (let current = pending.pop(); current; current = pending.pop()) {
       const { module, binding } = current;
       if (seen.has(binding)) continue;
       seen.add(binding);
       binding.mutated = true;
-      const { value, valueScope, imported } = binding;
-      if (value?.type === "Identifier") {
-        const origin = this.resolve(module, valueScope, value.name);
-        if (origin) pending.push(origin);
-      } else if (imported?.name === "*") {
+      const { imported } = binding;
+      for (const held of binding.aliases) {
+        if (followed.has(held)) continue;
+        followed.add(held);
+        for (const name of held.names) {
+          const origin = this.resolve(module, held.scope, name);
+          if (origin) pending.push(origin);
+        }
+      }
+      if (imported?.name === "*") {
         // Which export was written to is not recorded, so all of them count.
         const target = this.resolveSpecifier(module, imported.source);
         for (const name of target?.exports.keys() ?? []) {

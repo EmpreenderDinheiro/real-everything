@@ -46,6 +46,9 @@ accepts it as input, and a file inside an analysed folder is never used.
 
 The adapter is tested against an MCP server in this repository. No particular decompiler has been tested with it yet.
 
+Every question starts the server, asks once and stops it. A server that must be told to open a file first, and only then
+answers questions about it, needs a small wrapper that does both in one tool call.
+
 ## Write another kind
 
 Implement `NativeBackend` and pass it in `OperationContext.backends`, or add a `kind` to the configuration schema.
