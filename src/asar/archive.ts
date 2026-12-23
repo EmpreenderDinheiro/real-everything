@@ -30,7 +30,7 @@ export interface AsarArchive {
   size: number;
   headerSize: number;
   entries: AsarEntry[];
-  /** Grows when reading finds something wrong. */
+  /** Grows when reading finds something wrong; each unpacked file adds at most one. */
   problems: string[];
   read(entry: AsarEntry, maxBytes?: number): Promise<Buffer>;
   close(): Promise<void>;
@@ -146,6 +146,7 @@ export async function openAsar(input: string): Promise<AsarArchive> {
       throw new RevError("bad_asar", "Not an asar archive: the header is not JSON.");
     }
     const { entries, problems } = collect(header, 8 + headerSize, size);
+    const mismatched = new Set<string>();
     return {
       file,
       size,
@@ -170,7 +171,10 @@ export async function openAsar(input: string): Promise<AsarArchive> {
           const { size: actual } = await unpackedFile.stat();
           checkSize(actual);
           const mismatch = `${entry.path} has ${actual} bytes on disk, but the archive says ${entry.size}.`;
-          if (actual !== entry.size && problems.length < MAX_PROBLEMS && !problems.includes(mismatch)) problems.push(mismatch);
+          if (actual !== entry.size && !mismatched.has(entry.path)) {
+            mismatched.add(entry.path);
+            problems.push(mismatch);
+          }
           return await readExactly(unpackedFile, actual, 0);
         } finally {
           await unpackedFile.close();

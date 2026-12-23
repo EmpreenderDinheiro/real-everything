@@ -158,12 +158,12 @@ test("an assigned value is read in the scope where it was assigned", () => {
 
 test("a table that any code writes to is not trusted", () => {
   assert.equal(lastText({ "main.js": 'const K = { open: "a" }; f(K.open)' }), "a");
-  for (const write of ["Object.assign(K, o)", '[K.open] = ["b"]', "for (K.open of l);", '({ x: K.open } = o)', 'const A = K; A.open = "b"', "delete K.open"]) {
+  for (const write of ["Object.assign(K, o)", '[K.open] = ["b"]', "for (K.open of l);", '({ x: K.open } = o)', 'const A = K; A.open = "b"', "delete K.open", 'let A = K; A.open = "b"; A = z']) {
     assert.equal(lastText({ "main.js": `const K = { open: "a" }; ${write}; f(K.open)` }), null, write);
   }
   const table = 'const K = { open: "a" }; export { K }';
   assert.equal(lastText({ "main.js": 'import { K } from "./k.js"; f(K.open)', "k.js": table }), "a");
-  for (const [write, code] of [["import", 'import { K as k } from "./k.js"; k.open = "b"'], ["namespace", 'import * as n from "./k.js"; n.K.open = "b"']] as const) {
+  for (const [write, code] of [["import", 'import { K as k } from "./k.js"; k.open = "b"'], ["namespace", 'import * as n from "./k.js"; n.K.open = "b"'], ["namespace call", 'import * as n from "./k.js"; Object.assign(n.K, o)']] as const) {
     assert.equal(lastText({ "main.js": 'import { K } from "./k.js"; f(K.open)', "k.js": table, "other.js": code }), null, write);
   }
 });
