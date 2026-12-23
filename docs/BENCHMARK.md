@@ -235,7 +235,7 @@ question is about a binary, a runtime behaviour or a platform we do not read.
 
 No source file in this repository was found to be copied from the three projects, and none is known to be.
 
-The check, repeated on 2026-12-23 after the review fixes: every `.ts` file under `src` and `test`  was compared with the TypeScript, JavaScript, Python and Java files of the three clones, looking for four or
+The check, repeated on 2026-12-23 after the review fixes: every `.ts` file under `src` and `test` was compared with the TypeScript, JavaScript, Python and Java files of the three clones, looking for four or
 more consecutive identical lines, blank lines aside, after normalizing whitespace. It matched in these places:
 
 - The nine Electron fuse names, in order, in `src/electron/fuses.ts` and in rea's

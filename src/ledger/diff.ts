@@ -6,7 +6,7 @@ export interface Change {
 
 const isObject = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === "object" && !Array.isArray(value);
 
-const IDENTITY_KEYS = ["path", "channel", "direction", "scope", "name", "table", "change", "column", "from", "to", "kind", "method", "scheme", "host", "prop", "text", "key", "store", "code", "event", "handler", "accelerator", "global", "value", "fuse", "source"];
+const IDENTITY_KEYS = ["path", "channel", "direction", "scope", "name", "table", "change", "column", "from", "to", "kind", "method", "scheme", "host", "prop", "text", "key", "store", "code", "event", "handler", "accelerator", "global", "fuse", "source"];
 
 /** Rows are matched by identity, not position, so an insertion does not shift everything after it. */
 function identity(value: unknown): string | null {
@@ -15,6 +15,8 @@ function identity(value: unknown): string | null {
   if (typeof value.id === "string") return value.id;
   // One field may repeat, such as a channel used in both directions, so all that tell rows apart are joined.
   const parts = IDENTITY_KEYS.flatMap((key) => (typeof value[key] === "string" ? [value[key]] : []));
+  // A value tells unnamed rows apart; in a named row it is what changes.
+  if (typeof value.name !== "string" && typeof value.value === "string") parts.push(value.value);
   return parts.length > 0 ? parts.join(" ") : null;
 }
 
