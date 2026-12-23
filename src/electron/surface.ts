@@ -593,6 +593,7 @@ export async function analyseSurface(source: AppSource) {
   if (windows.length > 0) limitations.add("Calls on a window are listed when they are made on the variable or field that received it, not after it is passed elsewhere. When a function makes a window and then calls another that replaces it, later calls are listed for the first only.");
 
   if (windows.length > 0 || findings.length > 0) limitations.add("Preferences that are not set use the defaults of the application's Electron version.");
+  if (findings.some((finding) => finding.confidence === "confirmed")) limitations.add("A confirmed preference is written in the window's own options and no change to it was seen in the code that was read. Code that was not read, or that is built at run time, may still change it.");
 
   if (unlisted && menuSites.length > 0) limitations.add("Items that a function appends to a menu passed to it are not listed.");
   // The first use of each menu says what kind it is.

@@ -111,6 +111,12 @@ test("a spread constant that is written to or passed on may replace the preferen
     assert.deepEqual(await confidence(change, "{ ...z, webPreferences: { sandbox: false } }"), ["confirmed"], change);
   }
   assert.deepEqual(await confidence(""), ["confirmed"]);
+  for (const held of ["const s = { z }; s.z.webPreferences = {}", "exports.z = z", "const g = () => z", "[z].forEach((o) => { o.webPreferences = {} })", "for (const o of [z]) o.webPreferences = {}", "(0, z).webPreferences = {}", "function f(o = z) { o.webPreferences = {} }", "class A { constructor() { this.o = z } }"]) {
+    assert.deepEqual(await confidence(held), ["inferred"], held);
+  }
+  assert.deepEqual(await confidence("use(z.width); const y = { ...z }"), ["confirmed"]);
+  const shared = app(`${electron}const extra = {}; module.exports = { extra }; require("./b"); new W({ webPreferences: { sandbox: false }, ...extra })`, { "b.js": 'const { extra } = require("./main"); extra.webPreferences = { sandbox: true }' });
+  assert.deepEqual((await analyseSurface(shared)).data.securityFindings.map((finding) => finding.confidence), ["inferred"]);
   // The same constant spread twice is read once and gives the same answer again.
   assert.deepEqual(await confidence("", "{ webPreferences: { sandbox: false }, ...z, ...z }"), ["confirmed"]);
 });
@@ -119,5 +125,6 @@ test("many spreads and keys after the preferences take linear time", async () =>
   const count = 12_000;
   const start = performance.now();
   await analyseSurface(app(`${electron}new W({webPreferences:{sandbox:false},${"...{},".repeat(count)}${Array.from({ length: count }, (_, key) => `k${key}:1`).join()}})`));
+  await analyseSurface(app(`${electron}const b={${Array.from({ length: count * 2 }, (_, key) => `k${key}:1`).join()}};new W({webPreferences:{sandbox:false},${"...b,".repeat(count * 2)}})`));
   assert.ok(performance.now() - start < 8_000);
 });
