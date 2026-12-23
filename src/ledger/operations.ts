@@ -3,16 +3,30 @@ import path from "node:path";
 import { z } from "zod";
 import { type OperationContext, defineOperation } from "../core/operation.ts";
 import { resolveWritable } from "../core/policy.ts";
-import { redact } from "../core/redact.ts";
+import { redact, redactDeep } from "../core/redact.ts";
 import { readTarget, withSource } from "../core/source.ts";
 import { RevError } from "../core/types.ts";
-import { type Issue, checkAgainstSource, checkArtifacts, checkLedger } from "./check.ts";
+import { type Issue, checkAgainstSource, checkArtifacts, checkLedger, structureProblem } from "./check.ts";
 import { diffValues } from "./diff.ts";
-import { compareLedgers } from "./parity.ts";
+import { type ParityReport, compareLedgers } from "./parity.ts";
 import { renderLedger, renderParity } from "./render.ts";
 import { type Ledger, ledgerSchema } from "./schema.ts";
 
 const MAX_LEDGER_BYTES = 64 * 1024 * 1024;
+const MAX_ISSUES = 1000;
+
+/** `push(...list)` overflows the stack on long lists. */
+function append<T>(into: T[], from: readonly T[]): void {
+  for (const item of from) into.push(item);
+}
+
+function validation(features: number, issues: Issue[], limitations: string[]): { data: { valid: boolean; features: number; issues: Issue[] }; limitations: string[] } {
+  const valid = !issues.some((issue) => issue.severity === "error");
+  if (issues.length <= MAX_ISSUES) return { data: { valid, features, issues }, limitations };
+  limitations.push(`${issues.length} issues were found; only ${MAX_ISSUES} are listed, errors first.`);
+  const listed = [...issues.filter((issue) => issue.severity === "error"), ...issues.filter((issue) => issue.severity !== "error")].slice(0, MAX_ISSUES);
+  return { data: { valid, features, issues: listed }, limitations };
+}
 
 async function readJson({ policy }: OperationContext, file: string): Promise<unknown> {
   const { bytes } = await readTarget(policy, file, MAX_LEDGER_BYTES);
@@ -26,9 +40,12 @@ async function readJson({ policy }: OperationContext, file: string): Promise<unk
 async function readLedger(context: OperationContext, file: string): Promise<Ledger> {
   const parsed = ledgerSchema.safeParse(await readJson(context, file));
   if (!parsed.success) throw new RevError("bad_ledger", `${file} is not a valid ledger. Run ledger.validate for the list of problems.`);
+  const problem = structureProblem(parsed.data);
+  if (problem !== null) throw new RevError("bad_ledger", `${file} cannot be used (${problem}). Run ledger.validate for the list of problems.`);
   return parsed.data;
 }
 
+/** The last pass over the rendered text; callers redact their data before rendering too. */
 async function save({ policy }: OperationContext, output: string, text: string): Promise<string> {
   const file = await resolveWritable(policy, output);
   await mkdir(path.dirname(file), { recursive: true });
@@ -50,19 +67,19 @@ export const ledgerValidate = defineOperation({
     const parsed = ledgerSchema.safeParse(await readJson(context, input.ledger));
     if (!parsed.success) {
       const issues: Issue[] = parsed.error.issues.map((issue) => ({ severity: "error", feature: null, message: `${issue.path.join("/") || "(root)"}: ${issue.message}` }));
-      return { data: { valid: false, features: 0, issues }, limitations: ["Only the format was checked, because it is not valid."] };
+      return validation(0, issues, ["Only the format was checked, because it is not valid."]);
     }
     const issues = checkLedger(parsed.data);
     const limitations: string[] = [];
-    if (input.against === undefined) limitations.push("Evidence pointers and copied text were not checked: no application was given.");
+    if (input.against === undefined) limitations.push("Evidence pointers and copied text were not checked, and the build was not verified: no application was given.");
     else {
       await withSource(context.policy, input.against, async (source) => {
-        issues.push(...(await checkArtifacts(parsed.data, source, context.policy)));
-        issues.push(...(await checkAgainstSource(parsed.data, source, input.copied_words)));
-        limitations.push(...source.problems);
+        append(issues, await checkArtifacts(parsed.data, source, context.policy, limitations));
+        append(issues, await checkAgainstSource(parsed.data, source, input.copied_words, limitations));
+        append(limitations, source.problems);
       });
     }
-    return { data: { valid: !issues.some((issue) => issue.severity === "error"), features: parsed.data.features.length, issues }, limitations };
+    return validation(parsed.data.features.length, issues, limitations);
   },
 });
 
@@ -75,7 +92,7 @@ export const ledgerRender = defineOperation({
   writes: true,
   run: async (input, context) => {
     const ledger = await readLedger(context, input.ledger);
-    return { data: { output: await save(context, input.output, renderLedger(ledger)), features: ledger.features.length }, limitations: [] };
+    return { data: { output: await save(context, input.output, renderLedger(redactDeep(ledger) as Ledger)), features: ledger.features.length }, limitations: [] };
   },
 });
 
@@ -91,11 +108,13 @@ export const ledgerParity = defineOperation({
   },
   positional: ["reference", "target"],
   run: async (input, context) => {
-    const report = compareLedgers(await readLedger(context, input.reference), await readLedger(context, input.target));
-    const output = input.markdown === undefined ? undefined : await save(context, input.markdown, renderParity(report));
+    const limitations = ["Coverage is what the target ledger claims with evidence; the evidence itself was not executed or judged."];
+    const report = compareLedgers(await readLedger(context, input.reference), await readLedger(context, input.target), limitations);
+    // Redacted before rendering, because Markdown escaping hides a key from the patterns.
+    const output = input.markdown === undefined ? undefined : await save(context, input.markdown, renderParity(redactDeep(report) as ParityReport));
     return {
       data: { ...report, ...(output === undefined ? {} : { markdown: output }) },
-      limitations: ["Coverage is what the target ledger claims with evidence; the evidence itself was not executed or judged."],
+      limitations,
     };
   },
 });

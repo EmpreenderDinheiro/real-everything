@@ -43,7 +43,8 @@ function diffMaps(before: Map<string, unknown>, after: Map<string, unknown>, ign
   const changes: Change[] = [];
   const at = (key: string): string => `${path}/${key.replaceAll("~", "~0").replaceAll("/", "~1")}`;
   for (const [key, value] of before) {
-    if (after.has(key)) changes.push(...diffValues(value, after.get(key), ignore, at(key)));
+    // Not push(...list), which overflows the stack on long lists.
+    if (after.has(key)) for (const change of diffValues(value, after.get(key), ignore, at(key))) changes.push(change);
     else changes.push({ path: at(key), before: value });
   }
   for (const [key, value] of after) if (!before.has(key)) changes.push({ path: at(key), after: value });

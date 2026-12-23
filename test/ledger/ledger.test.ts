@@ -1,14 +1,17 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
+import fs from "node:fs";
 import { readFile } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import path from "node:path";
 import { test } from "node:test";
 import { UNRESTRICTED } from "../../src/core/policy.ts";
+import { RevError } from "../../src/core/types.ts";
 import { type Issue, checkAgainstSource, checkLedger } from "../../src/ledger/check.ts";
 import { diffValues } from "../../src/ledger/diff.ts";
 import { ledgerDiff, ledgerParity, ledgerRender, ledgerValidate } from "../../src/ledger/operations.ts";
 import { compareLedgers } from "../../src/ledger/parity.ts";
-import { renderLedger } from "../../src/ledger/render.ts";
+import { renderLedger, renderParity } from "../../src/ledger/render.ts";
 import { type LedgerInput, ledgerSchema } from "../../src/ledger/schema.ts";
 import { memorySource, packAsar, tempDir, writeTree } from "../support/fixtures.ts";
 
@@ -55,7 +58,7 @@ test("checks evidence positions and copied passages against the application", as
     feature("offset", { evidence: [{ file: "main.js", offset: 9999 }] }),
     feature("copy", { description: "It says: notes are SAFE with us, because we lock them." }),
   ]);
-  assert.deepEqual(issues.map((issue) => issue.feature), ["file", "offset", "line", "column", "copy"]);
+  assert.deepEqual(issues.map((issue) => issue.feature), ["file", "line", "column", "offset", "copy"]);
   assert.match(issues.at(-1)?.message ?? "", /own words/);
 });
 
@@ -110,7 +113,7 @@ test("diff matches rows by identity and can ignore keys", () => {
 test("text from an application cannot become markup", () => {
   const text = renderLedger(parse(ledger([feature("x", { title: "<img src=x> | [a](b)", evidence: [{ file: "a`b.js", note: "<script>" }] })])));
   assert.ok(!/<img|<script|\]\(b\)/.test(text.replaceAll("\\<", "").replaceAll("\\]", "")));
-  assert.match(text, /``a`b\.js``/);
+  assert.match(text, /`` a`b\.js ``/);
 });
 
 test("the operations work on files", async (t) => {
@@ -153,4 +156,168 @@ test("notices a ledger made from another build", async (t) => {
   assert.match((await issuesFor("resources/app.asar", "0".repeat(64))).join(), /^error: .*another build/);
   assert.match((await issuesFor("resources/gone.asar", sha256)).join(), /^warning: .*not checked/);
   assert.match((await issuesFor("../outside.bin", sha256)).join(), /^warning: .*not checked/);
+});
+
+const quick = async (run: () => unknown): Promise<void> => {
+  const start = performance.now();
+  await run();
+  assert.ok(performance.now() - start < 4000, `took ${Math.round(performance.now() - start)} ms`);
+};
+
+test("keys are redacted before Markdown escaping can hide them", async (t) => {
+  const root = await tempDir(t);
+  const key = `sk_${"live"}_${"a1B2c3D4".repeat(3)}`;
+  await writeTree(root, { "ledger.json": JSON.stringify(ledger([feature("a", { title: `Uses ${key}` })])), "other.json": JSON.stringify(ledger([])) });
+  const at = (name: string): string => path.join(root, name);
+  await ledgerRender.run({ ledger: at("ledger.json"), output: at("ledger.md") }, context);
+  await ledgerParity.run({ reference: at("ledger.json"), target: at("other.json"), markdown: at("parity.md") }, context);
+  for (const name of ["ledger.md", "parity.md"]) {
+    const text = await readFile(at(name), "utf8");
+    assert.ok(!text.includes("a1B2c3D4"), name);
+    assert.match(text, /redacted/);
+  }
+});
+
+test("application text cannot become HTML, structure or links", () => {
+  const text = renderLedger(parse(ledger([feature("x", { evidence: [{ file: "a``<img src=x onerror=alert(1)>``b.js" }] })])));
+  assert.match(text, /``` a``<img src=x onerror=alert\(1\)>``b\.js ```/);
+  for (const [given, shown] of [["~~~", "\\~\\~\\~"], ["# h", "\\# h"], ["> q", "\\> q"], ["- i", "\\- i"], ["+ i", "\\+ i"], ["12. i", "12\\. i"], ["1) i", "1\\) i"], ["===", "\\==="], ["a ~b~", "a \\~b\\~"]] as const) {
+    assert.ok(renderLedger(parse(ledger([feature("x", { description: given })]))).includes(`\n${shown}\n`), given);
+  }
+  const links = renderLedger(parse(ledger([feature("x", { title: "See http://a.test", description: "Or HTTPS://b.test and www.c.test", evidence: [{ file: "www.d/e.js" }] })])));
+  assert.ok(!/https?:\/\/|www\.[abc]/i.test(links));
+  assert.match(links, /`www\.d\/e\.js`/);
+});
+
+test("checks positions in every referenced file", async () => {
+  const source = memorySource({ "a.ts": "one\n", "b.bin": "\0\0\0\0", "main.js": "one\n" });
+  const check = (evidence: FeatureInput["evidence"]) => checkAgainstSource(parse(ledger([feature("a", { evidence })])), source);
+  assert.equal((await check([{ file: "a.ts", line: 9 }])).length, 1);
+  assert.equal((await check([{ file: "a.ts", offset: 4 }])).length, 1);
+  assert.equal((await check([{ file: "main.js", line: 1, offset: 99 }])).length, 1);
+  assert.equal((await check([{ file: "main.js", column: 2 }])).length, 1);
+  assert.equal((await check([{ file: "b.bin", line: 1 }])).length, 1);
+  assert.equal((await check([{ file: "b.bin", offset: 4 }])).length, 1);
+  assert.deepEqual(await check([{ file: "b.bin", offset: 3 }, { file: "a.ts", line: 1, column: 4 }]), []);
+});
+
+test("finds copies in scripts without spaces and behind escapes, and says what was not searched", async () => {
+  const chinese = "您的笔记会安全地保存在保险库中";
+  const japanese = "ノートは安全な金庫に保存されます";
+  const thai = "บันทึกของคุณปลอดภัย";
+  const source = memorySource({ "a.js": `x("${chinese}");y("${japanese}");z("${thai}")`, "b.js": "say('don\\'t close the window while we save it')", "c.ts": "one", "d.png": "two" });
+  const limitations: string[] = [];
+  const features = [chinese, japanese, thai, "Don't close the window while we save it."].map((description, index) => feature(`f${index}`, { description, evidence: [] }));
+  const issues = await checkAgainstSource(parse(ledger(features)), source, 8, limitations);
+  assert.deepEqual(issues.map((issue) => issue.feature).sort(), ["f0", "f1", "f2", "f3"]);
+  assert.match(limitations.join("\n"), /not searched for in 2 files.*c\.ts, d\.png/);
+  assert.match(limitations.join("\n"), /without spaces between words/);
+});
+
+test("says when the build was not verified", async (t) => {
+  const dir = await tempDir(t);
+  const archive = packAsar({ "main.js": "one\n" });
+  await writeTree(dir, { "app/resources/app.asar": archive, "app/other.bin": "x" });
+  const sha256 = createHash("sha256").update(archive).digest("hex");
+  const run = async (artifacts: { file: string; sha256?: string }[], against = "app") => {
+    await writeTree(dir, { "ledger.json": JSON.stringify(ledger([feature("a")], { subject: { name: "Demo Notes", version: "1.0.0", artifacts } })) });
+    const result = await ledgerValidate.run({ ledger: path.join(dir, "ledger.json"), against: path.join(dir, against) }, context);
+    return { issues: (result.data as { issues: Issue[] }).issues, limitations: result.limitations.join("\n") };
+  };
+  const other = createHash("sha256").update("x").digest("hex");
+  assert.match((await run([])).limitations, /build was not verified/);
+  assert.match((await run([{ file: "resources/app.asar" }])).limitations, /build was not verified/);
+  assert.match((await run([{ file: "other.bin", sha256: other }])).limitations, /build was not verified/);
+  assert.doesNotMatch((await run([{ file: "resources/app.asar", sha256 }])).limitations, /build was not verified/);
+  const directory = await run([{ file: "resources", sha256 }]);
+  assert.match(directory.issues.map((issue) => `${issue.severity}: ${issue.message}`).join(), /warning: .*not checked/);
+
+  const streams = t.mock.method(fs, "createReadStream");
+  syncBuiltinESMExports();
+  t.after(() => {
+    streams.mock.restore();
+    syncBuiltinESMExports();
+  });
+  assert.deepEqual((await run(Array.from({ length: 5 }, () => ({ file: "resources/app.asar", sha256 })))).issues, []);
+  assert.equal(streams.mock.callCount(), 1);
+});
+
+test("a file that cannot be read is a limitation, not a failure", async () => {
+  const source = memorySource({ "big.js": "", "main.js": "one\n" });
+  const read = source.read;
+  source.read = async (name) => {
+    if (name === "big.js") throw new RevError("too_large", "big.js is larger than the limit.");
+    return read(name);
+  };
+  source.readText = async (name) => (await source.read(name)).toString("utf8");
+  const limitations: string[] = [];
+  const issues = await checkAgainstSource(parse(ledger([feature("a", { description: "one two three four five six seven eight nine", evidence: [{ file: "main.js", line: 9 }] })])), source, 8, limitations);
+  assert.equal(issues.length, 1);
+  assert.match(limitations.join("\n"), /could not be read.*big\.js/);
+});
+
+test("the schema limits how much a ledger can hold", () => {
+  const many = <T>(length: number, make: (index: number) => T): T[] => Array.from({ length }, (_, index) => make(index));
+  const fails = (input: LedgerInput): boolean => !ledgerSchema.safeParse(input).success;
+  assert.ok(fails(ledger([], { areas: many(501, (index) => ({ id: `a${index}`, name: "A" })) })));
+  assert.ok(fails(ledger(many(20_001, (index) => feature(`f${index}`)))));
+  assert.ok(fails(ledger([], { subject: { name: "D", version: "1", artifacts: many(201, () => ({ file: "a" })) } })));
+});
+
+test("limits the words that are searched for copies", async () => {
+  const features = Array.from({ length: 700 }, (_, index) => feature(`f${index}`, { description: "a ".repeat(750), evidence: [] }));
+  const limitations: string[] = [];
+  await checkAgainstSource(parse(ledger(features)), memorySource({ "main.js": "one" }), 8, limitations);
+  assert.match(limitations.join("\n"), /first 500000 words/);
+});
+
+test("large ledgers take linear time", async () => {
+  const base = parse(ledger([feature("a")]));
+  const [one] = base.features;
+  assert.ok(one);
+  const many = (length: number, extra: (index: number) => object) => ({ ...base, features: Array.from({ length }, (_, index) => ({ ...one, id: `f${index}`, title: `t${index}`, ...extra(index) })) });
+  await quick(() => checkLedger(many(100_000, () => ({}))));
+  await quick(() => compareLedgers(base, many(40_000, () => ({ matches: ["a"] }))));
+  await quick(() => compareLedgers(many(20_000, () => ({})), many(20_000, (index) => ({ id: `g${index}`, title: `u${index}` }))));
+  const limitations: string[] = [];
+  await quick(() => compareLedgers(many(20_000, () => ({ title: "same words" })), many(20_000, (index) => ({ id: `g${index}`, title: "same words" })), limitations));
+  assert.match(limitations.join(), /suggestions/);
+});
+
+test("very long lists of issues and changes do not overflow, and the report is cut", async (t) => {
+  const root = await tempDir(t);
+  const evidence = Array.from({ length: 200_000 }, () => ({ file: "gone" }));
+  await writeTree(root, { "app.asar": packAsar({ "main.js": "one\n" }), "ledger.json": JSON.stringify(ledger([feature("a", { evidence })])) });
+  const result = await ledgerValidate.run({ ledger: path.join(root, "ledger.json"), against: path.join(root, "app.asar") }, context);
+  const data = result.data as { valid: boolean; issues: Issue[] };
+  assert.deepEqual([data.valid, data.issues.length], [false, 1000]);
+  assert.match(result.limitations.join("\n"), /200000 issues/);
+  const lines = Array.from({ length: 200_000 }, (_, index) => `l${index}`);
+  assert.equal(diffValues({ x: { lines } }, { x: { lines: [] } }).length, 200_000);
+});
+
+test("refuses to render or compare a ledger with broken ids", async (t) => {
+  const root = await tempDir(t);
+  await writeTree(root, {
+    "good.json": JSON.stringify(ledger([feature("a")])),
+    "twice.json": JSON.stringify(ledger([feature("a"), feature("a")])),
+    "areas.json": JSON.stringify(ledger([], { areas: [{ id: "notes", name: "A" }, { id: "notes", name: "B" }] })),
+    "lost.json": JSON.stringify(ledger([feature("a", { area: "nowhere" })])),
+  });
+  const at = (name: string): string => path.join(root, name);
+  const refused = { code: "bad_ledger", message: /ledger\.validate/ };
+  for (const name of ["twice.json", "areas.json", "lost.json"]) {
+    await assert.rejects(ledgerRender.run({ ledger: at(name), output: at("x.md") }, context), refused);
+    await assert.rejects(ledgerParity.run({ reference: at("good.json"), target: at(name) }, context), refused);
+    await assert.rejects(ledgerDiff.run({ before: at(name), after: at("good.json") }, context), refused);
+  }
+});
+
+test("coverage rounds down, and nothing to cover is not full coverage", () => {
+  const many = (length: number) => parse(ledger(Array.from({ length }, (_, index) => feature(`f${index}`))));
+  assert.equal(compareLedgers(many(2000), many(1999)).coverage, 99.9);
+  assert.equal(compareLedgers(many(3), many(2)).coverage, 66.6);
+  const empty = compareLedgers(many(0), many(1));
+  assert.equal(empty.coverage, null);
+  assert.match(renderParity(empty), /Nothing to cover/);
 });
