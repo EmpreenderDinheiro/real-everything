@@ -16,6 +16,8 @@ const snapshotSchema = z.strictObject({
 });
 export type Snapshot = z.output<typeof snapshotSchema>;
 
+const HASHED_AT_ONCE = 4;
+
 /** Positions, sizes and minified names move with every build, so they say nothing about behaviour. */
 const POSITION_KEYS = new Set(["evidence", "line", "column", "endLine", "offset", "registrations", "removals", "uses", "via", "files", "file", "bytes", "chunks", "root", "searched", "parsed"]);
 
@@ -30,14 +32,23 @@ async function takeSnapshot(context: OperationContext, target: string, sections:
     limitations.push(...source.problems);
     const manifest = source.files.some((file) => file.path === "package.json") ? (JSON.parse(await source.readText("package.json")) as { productName?: unknown; name?: unknown; version?: unknown }) : {};
     const text = (...values: unknown[]): string | null => values.find((value) => typeof value === "string") as string | undefined ?? null;
-    const rows = [];
-    for (const { path, size } of source.files) {
-      try {
-        rows.push({ path, size, sha256: createHash("sha256").update(await source.read(path)).digest("hex") });
-      } catch (error) {
-        limitations.push(`Not hashed: ${path}: ${errorMessage(error)}`);
+    // Opening a file is slow when a virus scanner looks at it first, so a few are read at a time.
+    const digests = new Map<string, string>();
+    const queue = source.files.values();
+    const worker = async (): Promise<void> => {
+      for (const { path } of queue) {
+        try {
+          digests.set(path, createHash("sha256").update(await source.read(path)).digest("hex"));
+        } catch (error) {
+          limitations.push(`Not hashed: ${path}: ${errorMessage(error)}`);
+        }
       }
-    }
+    };
+    await Promise.all(Array.from({ length: HASHED_AT_ONCE }, worker));
+    const rows = source.files.flatMap(({ path, size }) => {
+      const sha256 = digests.get(path);
+      return sha256 === undefined ? [] : [{ path, size, sha256 }];
+    });
     return { app: { name: text(manifest.productName, manifest.name), version: text(manifest.version) }, files: rows };
   });
   const results: Record<string, unknown> = {};
