@@ -15,8 +15,7 @@ Windows application from its shipped files, and checking our own application aga
 
 Paths given for a project are paths in its repository at that commit.
 
-Our side: the code of this repository on 2026-12-23. The application snapshot and version diff (`src/app`) were
-not merged yet.
+Our side: the code of this repository on 2026-12-23.
 
 ### Method
 
@@ -24,8 +23,9 @@ not merged yet.
 - A statement about a reference rests on its documentation or source. Documentation was taken at its word; the code
   behind it was mostly not audited, and no result was reproduced.
 - **not found** means not found in the parts read. It does not mean the project lacks it.
-- Ours was read from source. The tables do not claim that our operations were tested on real
-  applications.
+- Ours was read from source. Tests use small files made for them. `app.snapshot` and `app.diff` were also run on one real
+  application, Vortex 2.9.1 (GPL-3.0, a 270 MB archive): they finished, and a comparison with itself was empty. How
+  complete or right the results were was not measured.
 
 ### What was not checked
 
@@ -57,7 +57,7 @@ not merged yet.
 | Design tokens from CSS | yes | not found | not found | not found |
 | SQLite | schema only | schema and rows | via rea | via rea |
 | Product feature ledger and parity | yes | partial | partial | partial |
-| Version diff of an app | partial | yes | native functions | via rea |
+| Version diff of an app | yes | yes | native functions | via rea |
 | Native decompilation | external back end | yes, external engines | yes, external engines | via rea, IDA |
 | Dynamic analysis | no | yes | via rea, imports traces | yes |
 | Mobile and firmware | no | yes | yes | via rea |
@@ -141,7 +141,7 @@ than a CLI.
 **Ideas we adopt.** Keep what is verified visibly apart from what an agent concluded (our `confidence` field).
 
 **What we do differently.** We do not produce or export reconstructed source. Given the application, the ledger check
-rejects prose that repeats eight or more consecutive words of its files, a number that can be changed
+rejects prose that repeats eight or more consecutive words of its text files, a number that can be changed
 ([`src/ledger/check.ts`](../src/ledger/check.ts)).
 
 ### 3.3 harness-for-rea
@@ -188,7 +188,7 @@ This is the honest part: in most areas they, rea above all, offer more than we d
   harness-for-rea's replayed vectors. Our results say what the code contains, not what happens.
 - **Recovered names.** Without source maps we work from minified code even when an application ships a map.
 - **Comparisons.** rea compares graphs, functions, export shapes and captures; decomp.anything compares native
-  functions. Our application diff is not merged yet.
+  functions. Ours compares files and the results of our own analyses.
 - **Proof of a rebuild.** Our parity report counts what a ledger claims with an evidence pointer. It runs nothing
   ([`src/ledger/parity.ts`](../src/ledger/parity.ts)). rea's obligation ledgers and byte matching are far stronger.
 - **Maturity.** rea is at version 7, with releases, provider integrations and a large test tree. We are at 0.1.0,
@@ -216,7 +216,7 @@ question is about a binary, a runtime behaviour or a platform we do not read.
 | Design tokens measured from CSS | own improvement | done: [`src/design/tokens.ts`](../src/design/tokens.ts) |
 | Product feature ledger, copy check, parity, diff | own improvement | done: [`src/ledger`](../src/ledger) |
 | Open questions in the ledger | harness-for-rea | partial: [`src/ledger/schema.ts`](../src/ledger/schema.ts) lists them; nothing tracks who closed one |
-| Version diff of two applications | rea | in progress, not merged yet |
+| Version diff of two applications | rea | done: [`src/app/snapshot.ts`](../src/app/snapshot.ts) |
 | Native decompilation through external tools | rea, harness-for-rea | partial: [`src/native/backend.ts`](../src/native/backend.ts) |
 | Names and module paths from source maps | rea | planned. Names and structure only; no source is to be written out |
 | Trace one feature from a literal seed | rea, decomp.anything | planned |
@@ -235,8 +235,7 @@ question is about a binary, a runtime behaviour or a platform we do not read.
 
 No source file in this repository was found to be copied from the three projects, and none is known to be.
 
-The check, repeated on 2026-12-23 after the review fixes: every `.ts` file under `src` and `test`, the unmerged ones
-included, was compared with the TypeScript, JavaScript, Python and Java files of the three clones, looking for four or
+The check, repeated on 2026-12-23 after the review fixes: every `.ts` file under `src` and `test` was compared with the TypeScript, JavaScript, Python and Java files of the three clones, looking for four or
 more consecutive identical lines, blank lines aside, after normalizing whitespace. It matched in these places:
 
 - The nine Electron fuse names, in order, in `src/electron/fuses.ts` and in rea's

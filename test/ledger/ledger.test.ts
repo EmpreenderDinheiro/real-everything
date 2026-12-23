@@ -107,7 +107,28 @@ test("diff matches rows by identity and can ignore keys", () => {
   ]);
   assert.deepEqual(diffValues({ line: 1, "a/b": 1 }, { line: 2, "a/b": 2 }, new Set(["line"])), [{ path: "/a~1b", before: 1, after: 2 }]);
   assert.deepEqual(diffValues([1, 1], [1, 1]), []);
+  // A name used twice is told apart by its other fields.
+  const both = [{ channel: "c", direction: "in", n: 1 }, { channel: "c", direction: "out", n: 1 }];
+  assert.deepEqual(diffValues(both, [both[1], { ...both[0], n: 2 }]), [{ path: "/c in/n", before: 1, after: 2 }]);
+  // Rows without a name: equal ones cancel out, whatever their order and position.
+  const row = (width: number, line: number) => ({ options: { width }, line });
+  assert.deepEqual(diffValues([row(1, 1), row(1, 2), row(2, 3)], [row(2, 9), row(1, 8), row(3, 7)], new Set(["line"])), [{ path: "", before: row(1, 1) }, { path: "", after: row(3, 7) }]);
   assert.deepEqual(diffValues({ __proto__: null, constructor: 1 }, { constructor: 1 }), []);
+  assert.deepEqual(diffValues([{ size: { width: 1, height: 2 } }], [{ size: { height: 2, width: 1 } }]), []);
+  assert.deepEqual(diffValues([{ name: "Width", value: "1px" }], [{ name: "Width", value: "2px" }]), [{ path: "/Width/value", before: "1px", after: "2px" }]);
+});
+
+test("the order of plain values counts", () => {
+  assert.deepEqual(diffValues({ size: [800, 600] }, { size: [600, 800] }), [{ path: "/size", before: [800, 600], after: [600, 800] }]);
+  assert.deepEqual(diffValues([true, false], [false, true]), [{ path: "", before: [true, false], after: [false, true] }]);
+  assert.deepEqual(diffValues([1, { b: 1, a: 2 }], [1, { a: 2, b: 1 }]), []);
+  assert.deepEqual(diffValues(["a", "b"], ["b", "a"]), [{ path: "", before: ["a", "b"], after: ["b", "a"] }]);
+  assert.deepEqual(diffValues(["a", "b", "b"], ["new", "a", "b"]), [{ path: "/b", before: "b" }, { path: "/new", after: "new" }]);
+});
+
+test("many equal rows are compared in one pass", async () => {
+  const rows = Array.from({ length: 100_000 }, () => ({ options: { width: 1 } }));
+  await quick(() => assert.deepEqual(diffValues(rows, [...rows]), []));
 });
 
 test("text from an application cannot become markup", () => {
