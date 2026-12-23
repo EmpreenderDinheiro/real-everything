@@ -1,9 +1,12 @@
 import { z } from "zod";
+import type { NativeBackend } from "../native/backend.ts";
 import type { Policy } from "./policy.ts";
 import type { OperationResult } from "./types.ts";
 
 export interface OperationContext {
   policy: Policy;
+  /** Replaces the configured back ends, for embedding and tests. */
+  backends?: readonly NativeBackend[];
 }
 
 export interface Operation {
