@@ -167,3 +167,29 @@ test("nested rules, negated supports and wrapped theme selectors", async (t) => 
   const scope = (value: string) => data.customProperties.find((p: any) => p.value === value).scope;
   assert.deepEqual([scope("#111"), scope("#222"), scope("#333")], [":root", ".dark", ".dark"]);
 });
+
+test("many small rules inside one long selector list are read once", async (t) => {
+  const list = Array.from({ length: 20_000 }, (_, index) => `.c${index}`).join(",");
+  const started = Date.now();
+  const { data } = await tokens(t, { "a.css": `${list}{${".x{--a:1px;padding:var(--a)}".repeat(1000)}}` });
+  assert.ok(Date.now() - started < 8000, `${Date.now() - started} ms`);
+  assert.equal(data.spacing[0].count, 1000);
+});
+
+test("mixed selector lists, & on the root, unset and inherit", async (t) => {
+  const { data } = await tokens(t, {
+    "a.css": `
+      :root { --c: #000; --u: 9px; --i: 9px; &.dark { --only: #222 } }
+      .dark { --c: #111 }
+      .card, .dark .card { color: var(--c) }
+      .dark .b { background: var(--only) }
+      .u { --u: unset; margin: var(--u, 3px) }
+      .i { --i: inherit; padding: var(--i, 5px); gap: inherit; font-weight: unset }
+    `,
+  });
+  assert.equal(data.colors.find((c: any) => c.value === "#000000").count, 1);
+  assert.equal(data.colors.find((c: any) => c.value === "#222222").count, 1);
+  assert.equal(data.customProperties.find((p: any) => p.name === "--only").scope, ".dark");
+  assert.deepEqual([values(data.spacing), values(data.typography.weights)], [["3px"], []]);
+  assert.ok(!data.customProperties.some((p: any) => /^(?:unset|inherit)$/.test(p.value)));
+});

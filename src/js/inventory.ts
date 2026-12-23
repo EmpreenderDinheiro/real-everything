@@ -8,7 +8,7 @@ import { looksLikeSecret } from "../core/redact.ts";
 import { type AppSource, withSource } from "../core/source.ts";
 import { type Evidence, errorMessage } from "../core/types.ts";
 import { MODULE_PATH, type PathMarker, isPackageName, licenseBanners, packageOfPath, pathMarkers } from "./modules.ts";
-import { type Node, type ParsedFile, isJavaScript, lineIndex, parseFile } from "./parse.ts";
+import { type Node, childrenOf, type ParsedFile, isJavaScript, lineIndex, parseFile } from "./parse.ts";
 import { propertyName } from "./program.ts";
 import { GAP, calleeName, dotted, keyName, literalText, properties, traverse } from "./traverse.ts";
 
@@ -278,16 +278,30 @@ function eitherModifier(node: Node): string[] | null {
   return found;
 }
 
+/** Whether a modifier key is read anywhere inside; an operand too large to search counts as if it were. */
+function mentionsModifier(node: Node): boolean {
+  const pending = [node];
+  for (let seen = 0; pending.length > 0; seen += 1) {
+    const part = pending.pop() as Node;
+    if (seen >= 200 || modifierOf(part) !== null) return true;
+    for (const child of childrenOf(part)) pending.push(child);
+  }
+  return false;
+}
+
 /**
  * Modifiers required, or ruled out, by the operands joined with `&&` to a key test or to a group around it. The other
- * side of an `||` is another way in, so nothing is taken from it.
+ * side of an `||` is another way in, so nothing is taken from it. The list is null when it cannot be told: an operand
+ * reads a modifier in some other way, or the climb was cut short.
  */
-function modifiersAround(ancestors: readonly Node[], test: Node): { modifiers: string[]; excluded: string[] } {
+function modifiersAround(ancestors: readonly Node[], test: Node): { modifiers: string[] | null; excluded: string[] } {
   const required = new Set<string>();
   const excluded = new Set<string>();
   let child = test;
   let budget = 200;
-  for (let index = ancestors.length - 1; index >= 0; index -= 1) {
+  const floor = Math.max(0, ancestors.length - MAX_UP);
+  let unknown = floor > 0 && ancestors.slice(floor - 1).every((ancestor) => ancestor.type === "LogicalExpression");
+  for (let index = ancestors.length - 1; index >= floor; index -= 1) {
     const ancestor = ancestors[index] as Node;
     if (ancestor.type !== "LogicalExpression") break;
     if (ancestor.operator !== "&&") {
@@ -302,13 +316,21 @@ function modifiersAround(ancestors: readonly Node[], test: Node): { modifiers: s
       else if (part.type === "UnaryExpression" && part.operator === "!") {
         const ruled = modifierOf(part.argument) ?? null;
         if (ruled !== null) excluded.add(ruled);
+        else unknown ||= mentionsModifier(part);
       } else if (part.type === "LogicalExpression" && part.operator === "&&") pending.push(part.left, part.right);
-      else for (const either of eitherModifier(part) ?? []) required.add(either);
+      else {
+        const either = eitherModifier(part);
+        if (either) for (const name of either) required.add(name);
+        else unknown ||= mentionsModifier(part);
+      }
     }
-    if (budget <= 0) break;
+    if (budget <= 0) {
+      unknown = true;
+      break;
+    }
     child = ancestor;
   }
-  return { modifiers: [...required].sort(), excluded: [...excluded].sort() };
+  return { modifiers: unknown ? null : [...required].sort(), excluded: [...excluded].sort() };
 }
 
 function analyse(facts: Facts, parsed: ParsedFile, files: ReadonlySet<string>): void {
@@ -677,7 +699,7 @@ export const jsInventory = defineOperation({
       if (facts.webpackNumericModules > 0) limitations.push(`${facts.webpackNumericModules} bundled functions are keyed by number only, so their module paths are unknown.`);
       limitations.push(
         "Static reading of literals only: values built at run time, loaded from a server, or held in variables are missed.",
-        "Shortcut modifiers are read from the && operands around a key test only; nested if, switch and early returns are not followed.",
+        "Shortcut modifiers are read from the && operands around a key test only, and left out where they cannot be told; nested if, switch and early returns are not followed.",
         "Calls are recognised by name (track, fetch, jsx and the like); renamed helpers in minified code are missed, and unrelated functions with these names are included.",
       );
       const strings = Object.fromEntries(CATEGORIES.map((category) => [category, facts.strings[category].list(input.max_strings)])) as Record<Category, unknown[]>;

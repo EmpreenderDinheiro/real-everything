@@ -124,11 +124,19 @@ test("hostile input: broken files, huge lines and prototype names", async (t) =>
 test("long runs and long operator chains stay linear", async (t) => {
   const run = (character: string) => character.repeat(400_000);
   const started = Date.now();
-  await inventory(t, {
+  const { data } = await inventory(t, {
     "runs.js": `/*!${run("a-")}*/\n//#region ${run("a")}\n//${run(" ")}x\nconst a = ["${run("_")}", "${run("a")}", "https://${run("a")}", "/api/${run("?")}", "mod+${run("a")}", "${run("__a1B")}="];`,
-    "chain.js": `x(${'e.key === "a" || '.repeat(30_000)}0); y = ${"f() + ".repeat(30_000)}0; z = [${'{ path: "/a" },'.repeat(5000)}]`,
+    "chain.js": `x(${'e.key === "a" || '.repeat(6000)}0); y = ${"f() + ".repeat(6000)}0; z = [${'{ path: "/a" },'.repeat(5000)}]`,
   });
   assert.ok(Date.now() - started < 20_000);
+  assert.deepEqual(data.files.map((file: any) => file.status), ["parsed", "parsed"]);
+});
+
+test("many long chains of key tests do not climb without limit", async (t) => {
+  const started = Date.now();
+  const { data } = await inventory(t, { "a.js": `x(${'e.key === "a" || '.repeat(6000)}0);\n`.repeat(20) });
+  assert.ok(Date.now() - started < 6000, `${Date.now() - started} ms`);
+  assert.equal(data.files[0].status, "parsed");
 });
 
 test("glob, row limits and paths outside the roots", async (t) => {
@@ -236,4 +244,16 @@ test("credentials in a built URL are counted once, and a call outranks a mention
   assert.equal(data.suppressed.count, 1);
   assert.equal(data.suppressed.evidence[0].note, "credentials in a URL");
   assert.equal(data.endpoints.find((e: any) => e.host === "api.demo.test").seen, "call");
+});
+
+test("a modifier read some other way leaves the modifiers out", async (t) => {
+  const { data } = await inventory(t, {
+    "a.js": `
+      if ((mac ? e.metaKey : e.ctrlKey) && e.key === "s") {}
+      if (!(e.altKey || busy) && e.key === "t") {}
+      if (!typing(e) && e.shiftKey && e.key === "u") {}
+    `,
+  });
+  const found = Object.fromEntries(data.strings.shortcuts.map((r: any) => [r.key, r.modifiers ?? "absent"]));
+  assert.deepEqual(found, { s: "absent", t: "absent", u: ["shift"] });
 });

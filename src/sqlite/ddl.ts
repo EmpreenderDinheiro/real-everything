@@ -20,8 +20,8 @@ interface Token {
   type: "word" | "name" | "string" | "punctuation" | "gap";
 }
 
-/** `\u0000` marks a part of the source string that is only known at run time. */
-const TOKEN = /--[^\n]*|\/\*[\s\S]*?(?:\*\/|$)|\s+|("(?:[^"]|"")*"?|`(?:[^`]|``)*`?|\[[^\]]*\]?)|('(?:[^']|'')*'?)|(\u0000)|([\p{L}\p{N}_$]+)|([\s\S])/gu;
+/** As in SQLite, any non-ASCII character can be part of a word. `\u0000` marks a part only known at run time. */
+const TOKEN = /--[^\n]*|\/\*[\s\S]*?(?:\*\/|$)|\s+|("(?:[^"]|"")*"?|`(?:[^`]|``)*`?|\[[^\]]*\]?)|('(?:[^']|'')*'?)|(\u0000)|([A-Za-z0-9_$\u0080-\u{10ffff}]+)|([\s\S])/gu;
 
 export function tokenize(sql: string): Token[] {
   const tokens: Token[] = [];

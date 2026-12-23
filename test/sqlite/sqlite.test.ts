@@ -89,6 +89,7 @@ test("reads DDL tolerantly", () => {
   assert.deepEqual(readDdl("CREATE TABLE cache_\u0000 (x)"), []);
   for (const prose of ["Please create table users (required) first", "Create table users as needed", "Failed. Will drop table users"]) assert.deepEqual(readDdl(prose), [], prose);
   assert.equal(readDdl("CREATE TABLE t AS SELECT 1").length, 1);
+  assert.equal(readDdl("CREATE VIRTUAL TABLE s\u{1F600} USING fts4(a)").length, 1);
   assert.equal(readDdl("\u0000 CREATE TABLE a (id)").length, 1);
   assert.equal(readDdl("SELECT 1; \u0000 CREATE TABLE a (id)").length, 1);
   assert.deepEqual(readDdl("could not \u0000 create table users (retry)"), []);
@@ -209,4 +210,18 @@ test("a virtual table is not connected, so its content view is not compiled", as
   const table = new Map<string, any>(data.tables.map((row: any) => [row.name, row]));
   assert.deepEqual([table.get("search").kind, table.get("search").module, table.get("search").columns], ["virtual", "fts4", []]);
   assert.deepEqual([table.get("plain").columns, table.get("plain").indexes], [[{ name: "a", type: "" }], []]);
+});
+
+test("a virtual table with a non-ASCII name and a false root page is still not connected", async (t) => {
+  const file = path.join(await tempDir(t), "crafted.db");
+  const database = new DatabaseSync(file, { defensive: false } as ConstructorParameters<typeof DatabaseSync>[1]);
+  database.exec('CREATE TABLE t (a); CREATE VIEW deep AS SELECT a FROM t; CREATE VIRTUAL TABLE s\u{1F600} USING fts4(content="deep")');
+  database.exec("DROP VIEW deep; CREATE VIEW v0 AS SELECT a FROM t");
+  for (let i = 0; i < 14; i += 1) database.exec(`CREATE VIEW v${i + 1} AS SELECT x.a a FROM v${i} x, v${i} y`);
+  database.exec("CREATE VIEW deep AS SELECT a FROM v14; PRAGMA writable_schema = ON; UPDATE sqlite_schema SET rootpage = 2 WHERE name = 's\u{1F600}'");
+  database.close();
+  const started = Date.now();
+  const { data } = (await sqliteSchema.run({ target: file }, context)) as Result;
+  assert.ok(Date.now() - started < 3000, `${Date.now() - started} ms`);
+  assert.equal(data.tables.find((row: any) => row.name.startsWith("s")).kind, "virtual");
 });
