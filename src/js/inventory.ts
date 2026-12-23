@@ -143,7 +143,10 @@ const FILE_PATH = /^\/(?:usr|tmp|etc|var|bin|opt|home|proc|dev|Users|Library|App
 /** XML namespaces are identifiers written as URLs; nothing connects to them. */
 const NAMESPACE_HOSTS = new Set(["www.w3.org", "schemas.openxmlformats.org", "schemas.microsoft.com", "schemas.xmlsoap.org", "purl.org", "ns.adobe.com"]);
 /** UUIDs and generated class names trip the entropy test; they are still never printed, only not reported as secrets. */
-const BENIGN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$|^[\w-]*__[\w-]*$/i;
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const isBenign = (text: string): boolean => UUID.test(text) || (text.includes("__") && /^[\w-]+$/.test(text));
+/** How far up the tree context is looked for: a long chain of operators nests once per term, and looking to the root each time is quadratic. */
+const MAX_UP = 100;
 
 /** Path segments that carry an identifier or a token are replaced by a placeholder. */
 function cleanPath(text: string): string {
@@ -160,7 +163,7 @@ function cleanPath(text: string): string {
 
 function queryNames(query: string): string[] {
   const names = query.slice(1).split("&").map((pair) => pair.split("=")[0] as string);
-  return [...new Set(names.filter((name) => /^[\w.[\]-]{1,40}$/.test(name) && !looksLikeSecret(name)))];
+  return [...new Set(names.filter((name) => /^[\w.[\]-]{1,40}$/.test(name) && !looksLikeSecret(name)))].slice(0, 40);
 }
 
 function endpointOf(facts: Facts, text: string, kind: EndpointRow["kind"] | null, evidence: Evidence, method: string | null = null): void {
@@ -184,7 +187,7 @@ function endpointOf(facts: Facts, text: string, kind: EndpointRow["kind"] | null
   }
   const stored = facts.endpoints.add(`${kind} ${row.scheme} ${row.host} ${row.path}`, { kind, ...row, methods: [] }, evidence);
   if (method && /^[A-Za-z]{3,7}$/.test(method) && !stored.methods.includes(method.toUpperCase())) stored.methods.push(method.toUpperCase());
-  for (const name of row.query) if (!stored.query.includes(name)) stored.query.push(name);
+  for (const name of row.query) if (stored.query.length < 40 && !stored.query.includes(name)) stored.query.push(name);
 }
 
 const ROUTE_KEYS = ["element", "component", "Component", "children", "lazy", "loader", "action", "errorElement"];
@@ -193,7 +196,7 @@ function addRoute(facts: Facts, routes: Map<Node, string>, ancestors: readonly N
   const value = show(cleanPath(text), 160);
   if (value === null) return;
   let parent: string | null = null;
-  for (let index = ancestors.length - 1; index >= 0 && parent === null; index -= 1) parent = routes.get(ancestors[index] as Node) ?? null;
+  for (let index = ancestors.length - 1; index >= Math.max(0, ancestors.length - MAX_UP) && parent === null; index -= 1) parent = routes.get(ancestors[index] as Node) ?? null;
   routes.set(node, value);
   const confidence = keys.length > 0 || kind === "create-route" ? "confirmed" : "inferred";
   facts.routes.add(`${kind} ${parent} ${value}`, { path: value, parent, kind, confidence, keys }, evidence);
@@ -284,7 +287,7 @@ function analyse(facts: Facts, parsed: ParsedFile, files: ReadonlySet<string>): 
     const text = literalText(pathNode);
     if (!pathNode || text === null || jsxProps.has(node)) return;
     const keys = ROUTE_KEYS.filter((key) => values.has(key));
-    const nested = ancestors.some((ancestor) => routes.has(ancestor));
+    const nested = ancestors.slice(-MAX_UP).some((ancestor) => routes.has(ancestor));
     if (values.has("method") || API_PATH.test(text)) {
       consumed.add(pathNode);
       endpointOf(facts, text, null, at(pathNode), literalText(values.get("method")));
@@ -356,7 +359,7 @@ function analyse(facts: Facts, parsed: ParsedFile, files: ReadonlySet<string>): 
     if ((property !== "key" && property !== "code") || text === null || !KEY_NAME.test(text)) return;
     // The modifiers are tested in the same condition as the key.
     let condition = null as Node | null;
-    for (let index = ancestors.length - 1; index >= 0; index -= 1) {
+    for (let index = ancestors.length - 1; index >= Math.max(0, ancestors.length - MAX_UP); index -= 1) {
       const ancestor = ancestors[index] as Node;
       if (ancestor.type === "LogicalExpression" || ancestor.type === "UnaryExpression") condition = ancestor;
       else if (ancestor.type !== "BinaryExpression") break;
@@ -421,7 +424,7 @@ function analyse(facts: Facts, parsed: ParsedFile, files: ReadonlySet<string>): 
       case "Property": {
         const key = keyName(node);
         // webpack development builds and esbuild wrappers key each module by its path.
-        if (key !== null && (node.value.type === "FunctionExpression" || node.value.type === "ArrowFunctionExpression") && key.includes("/") && MODULE_PATH.test(key)) {
+        if (key !== null && (node.value.type === "FunctionExpression" || node.value.type === "ArrowFunctionExpression") && key.includes("/") && key.length < 300 && MODULE_PATH.test(key)) {
           addModule(facts, file, { path: key.replace(/^\.\//, ""), marker: "module-key", line: parsed.at(node.start).line ?? 1, endLine: parsed.at(node.end).line ?? 1 });
         } else if (key !== null && /^\d+$/.test(key) && node.value.type !== "Literal" && /Function/.test(node.value.type)) facts.webpackNumericModules += 1;
         else if (key === "code") {
@@ -467,7 +470,7 @@ function analyse(facts: Facts, parsed: ParsedFile, files: ReadonlySet<string>): 
         const text = literalText(node);
         if (text === null || text.length < 2) break;
         if (text.length >= 8 && text.length <= 20_000 && looksLikeSecret(text)) {
-          if (!BENIGN.test(text)) suppress(facts, at(node));
+          if (!isBenign(text)) suppress(facts, at(node));
           break;
         }
         if (consumed.has(node)) break;

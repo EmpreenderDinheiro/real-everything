@@ -79,7 +79,8 @@ const numberOf = (node: Node | null | undefined): number | null => (node?.type =
 
 /** The migration a statement belongs to, when its surroundings say so with a literal number. */
 function migrationOf(ancestors: readonly Node[]): number | null {
-  for (let index = ancestors.length - 1; index >= 0; index -= 1) {
+  // Bounded: a long chain of operators nests once per term.
+  for (let index = ancestors.length - 1; index >= Math.max(0, ancestors.length - 100); index -= 1) {
     const node = ancestors[index] as Node;
     if (node.type === "ObjectExpression") {
       const values = properties(node);

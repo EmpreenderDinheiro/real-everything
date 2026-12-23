@@ -67,7 +67,9 @@ export function resolver(definitions: ReadonlyMap<string, ReadonlyMap<string, st
   const memo = new Map<string, string | null>();
   const lookup = (name: string, scope: string): string | undefined =>
     definitions.get(scope)?.get(name) ?? definitions.get(":root")?.get(name) ?? definitions.get("component")?.get(name);
-  return (value, scope) => {
+  /** Whole values, failures included, so a hopeless chain used by many rules is followed once. */
+  const results = new Map<string, string | null>();
+  const resolve = (value: string, scope: string): string | null => {
     let budget = 200;
     const visiting = new Set<string>();
     const expand = (text: string): string | null => {
@@ -105,18 +107,29 @@ export function resolver(definitions: ReadonlyMap<string, ReadonlyMap<string, st
     };
     return expand(value);
   };
+  return (value, scope) => {
+    if (!value.includes("var(")) return value.length > MAX_VALUE ? null : value;
+    const key = `${scope}\n${value}`;
+    let result = results.get(key);
+    if (result === undefined) results.set(key, (result = resolve(value, scope)));
+    return result;
+  };
 }
 
 /* ---- values ---- */
 
-const TIME = /^-?(\d*\.?\d+)(ms|s)$/i;
-const LENGTH = /^-?\d*\.?\d+(?:e-?\d+)?(px|rem|em|%|vh|vw|ch|ex|pt|dvh|dvw|svh|lvh|vmin|vmax|fr|cqw|cqh)$/i;
+// Written so that no two parts can match the same digits, which keeps long runs linear.
+const NUMBER = "-?(?:\\d+(?:\\.\\d+)?|\\.\\d+)";
+const TIME = new RegExp(`^(${NUMBER})(ms|s)$`, "i");
+const LENGTH = new RegExp(`^${NUMBER}(?:e-?\\d+)?(px|rem|em|%|vh|vw|ch|ex|pt|dvh|dvw|svh|lvh|vmin|vmax|fr|cqw|cqh)$`, "i");
+const PLAIN = new RegExp(`^(${NUMBER}(?:e-?\\d+)?)(px|rem)?$`);
+const BARE_NUMBER = new RegExp(`^${NUMBER}$`);
 const EASING = /^(?:ease|ease-in|ease-out|ease-in-out|linear|step-start|step-end)$/i;
 
 /** px for px and rem, `0` as 0px, a simple calc() worked out; other units stay text. Null for keywords. */
 export function measure(token: string): string | null {
   const text = token.trim().toLowerCase();
-  const plain = /^(-?\d*\.?\d+(?:e-?\d+)?)(px|rem)?$/.exec(text);
+  const plain = PLAIN.exec(text);
   if (plain) {
     const number = Number(plain[1]);
     if (!plain[2] && number !== 0) return null;
@@ -166,6 +179,8 @@ function colorsIn(property: string, value: string): string[] {
   return found;
 }
 
+const GENERIC_FAMILY = /^(?:serif|sans-serif|monospace|cursive|fantasy|system-ui|ui-serif|ui-sans-serif|ui-monospace)$/i;
+
 export function kindOf(name: string, value: string): TokenKind {
   const text = value.trim();
   if (text === "") return "other";
@@ -176,15 +191,17 @@ export function kindOf(name: string, value: string): TokenKind {
   const colors = colorsIn("--", text);
   if (words.length >= 3 && colors.length > 0 && words.filter((word) => measure(word) !== null).length >= 2) return "shadow";
   if (parts.length === 1 && words.length === 1 && colors.length === 1) return "color";
-  if (/font|family/i.test(name) && !/size|weight/i.test(name) && /[a-z]/i.test(text)) return "font";
-  if (/^-?\d*\.?\d+$/.test(text)) return "number";
+  const stack = parts.length > 1 && GENERIC_FAMILY.test(parts.at(-1)?.join(" ") ?? "");
+  if (stack || (/font|family/i.test(name) && !/size|weight/i.test(name) && /[a-z]/i.test(text))) return "font";
+  if (BARE_NUMBER.test(text)) return "number";
   if (words.length === 1 && parts.length === 1 && measure(text) !== null) return "length";
   return "other";
 }
 
 /** A value as measured, never free text: strings and urls are blanked. */
 function shown(value: string, max = 120): string | null {
-  const blanked = value.replace(/url\([^)]*\)?/gi, "url(…)").replace(/(["'])(?:\\.|(?!\1)[^\\])*\1/g, "$1…$1");
+  // Cut first: an unclosed url( or quote would otherwise be searched for from every position.
+  const blanked = value.slice(0, 1000).replace(/url\([^)]*\)?/gi, "url(…)").replace(/(["'])(?:\\.|(?!\1)[^\\])*\1/g, "$1…$1");
   return printable(blanked, max);
 }
 
@@ -220,7 +237,7 @@ function typography(measures: Measures, property: string, value: string, evidenc
   const weight = (text: string): void => {
     if (WEIGHTS.test(text)) count(measures, "fontWeights", text === "normal" ? "400" : text === "bold" ? "700" : text, evidence);
   };
-  const lineHeight = (text: string): void => count(measures, "lineHeights", /^\d*\.?\d+$/.test(text) ? text : measure(text), evidence);
+  const lineHeight = (text: string): void => count(measures, "lineHeights", BARE_NUMBER.test(text) ? text : measure(text), evidence);
   if (property === "font-family") {
     if (!/^(?:inherit|initial|unset|revert)$/i.test(value)) family(value);
   } else if (property === "font-size") length(measures, "fontSizes", value, evidence);
@@ -229,7 +246,7 @@ function typography(measures: Measures, property: string, value: string, evidenc
   else if (property === "letter-spacing") length(measures, "letterSpacing", value, evidence);
   else {
     // font: [style weight] size[/line-height] family
-    const parsed = /^(.*?)(?:^|\s)(-?\d*\.?\d+(?:px|rem|em|%|pt))(?:\s*\/\s*([\w.%]+))?\s+(.+)$/.exec(value);
+    const parsed = /^(.*?)(?:^|\s)((?:\d+(?:\.\d+)?|\.\d+)(?:px|rem|em|%|pt))(?:\s*\/\s*([\w.%]+))?\s+(.+)$/.exec(value);
     if (!parsed) return;
     for (const word of (parsed[1] as string).split(/\s+/)) weight(word);
     length(measures, "fontSizes", parsed[2] as string, evidence);
@@ -245,7 +262,7 @@ function motion(measures: Measures, property: string, value: string, evidence: E
       const time = TIME.exec(token);
       if (time) {
         // In the shorthands the second time of a group is the delay.
-        if (!timed) count(measures, "durations", `${Math.round(Number(time[1]) * (time[2]?.toLowerCase() === "s" ? 1000 : 1) * 100) / 100}ms`, evidence);
+        if (!timed) count(measures, "durations", `${Math.round(Math.abs(Number(time[1])) * (time[2]?.toLowerCase() === "s" ? 1000 : 1) * 100) / 100}ms`, evidence);
         timed = true;
       } else if (!property.endsWith("duration") && (EASING.test(token) || /^(?:cubic-bezier|steps|linear)\(/i.test(token))) count(measures, "easings", shown(token.toLowerCase().replace(/\s+/g, "")), evidence);
     }
@@ -291,8 +308,8 @@ function atRule(measures: Measures, rule: AtRule, evidence: Evidence): void {
   } else if (name === "media") {
     // Both `min-width: 40rem` and the range form `width >= 40rem`.
     const found = [
-      ...[...rule.params.matchAll(/(min|max)-(width|height)\s*:\s*([\d.]+(?:px|rem|em))/gi)].map((m) => [`${m[1]}-${m[2]}`, m[3] as string]),
-      ...[...rule.params.matchAll(/\b(width|height)\s*([<>]=?)\s*([\d.]+(?:px|rem|em))/gi)].map((m) => [`${m[1]} ${m[2]}`, m[3] as string]),
+      ...[...rule.params.matchAll(/(min|max)-(width|height)\s*:\s*([\d.]{1,12}(?:px|rem|em))/gi)].map((m) => [`${m[1]}-${m[2]}`, m[3] as string]),
+      ...[...rule.params.matchAll(/\b(width|height)\s*([<>]=?)\s*([\d.]{1,12}(?:px|rem|em))/gi)].map((m) => [`${m[1]} ${m[2]}`, m[3] as string]),
     ];
     for (const [feature, size] of found as [string, string][]) {
       // em in a media query is relative to the initial font size, like rem.
@@ -303,7 +320,8 @@ function atRule(measures: Measures, rule: AtRule, evidence: Evidence): void {
   }
 }
 
-const HASHED_CLASS = /\.(?:_[A-Za-z][\w-]*_[A-Za-z0-9-]{5,}(?:_\d+)?|[A-Za-z][\w-]*__[A-Za-z0-9-]{5,})(?![\w-])/g;
+const CLASS = /\.([A-Za-z_][\w-]*)/g;
+const HASHED = /^(?:_[A-Za-z][\w-]*_[A-Za-z0-9-]{5,}(?:_\d+)?|[A-Za-z][\w-]*__[A-Za-z0-9-]{5,}|[A-Za-z][A-Za-z0-9-]*_[A-Za-z0-9-]+_(?=[A-Za-z0-9]*\d)[A-Za-z0-9]{5})$/;
 
 /** Inline sheets of a page, each with the line it starts on. */
 export function styleBlocks(html: string): { css: string; line: number }[] {
@@ -311,13 +329,12 @@ export function styleBlocks(html: string): { css: string; line: number }[] {
   const open = /<style(?=[\s>/])[^<>]*>/gi;
   const close = /<\/style/gi;
   let line = 1;
-  let counted = 0;
+  let newline = html.indexOf("\n");
   for (let match = open.exec(html); match; match = open.exec(html)) {
     const start = match.index + match[0].length;
     close.lastIndex = start;
     const end = close.exec(html)?.index ?? html.length;
-    for (let at = html.indexOf("\n", counted); at >= 0 && at < start; at = html.indexOf("\n", at + 1)) line += 1;
-    counted = start;
+    for (; newline >= 0 && newline < start; newline = html.indexOf("\n", newline + 1)) line += 1;
     result.push({ css: html.slice(start, end), line });
     open.lastIndex = end;
   }
@@ -382,6 +399,7 @@ export const designTokens = defineOperation({
         const sheet: Sheet = { path: entry.path, bytes: entry.size, rules: 0, declarations: 0, customProperties: 0, twInternals: 0, cssModuleClasses: 0, status: "parsed" };
         files.push(sheet);
         const moduleClasses = new Set<string>();
+        const themes = new WeakMap<object, string>();
         for (const block of blocks) {
           let root: postcss.Root;
           try {
@@ -393,27 +411,34 @@ export const designTokens = defineOperation({
             limitations.push(`Not analysed, could not parse ${entry.path}: ${printable(reason, 80) ?? "invalid CSS"}`);
             continue;
           }
-          root.walk((node) => {
-            const evidence: Evidence = { file: entry.path, line: (node.source?.start?.line ?? 1) + block.line - 1, column: node.source?.start?.column ?? 1 };
-            if (node.type === "rule") {
-              sheet.rules += 1;
-              for (const match of node.selector.matchAll(HASHED_CLASS)) moduleClasses.add(match[0]);
-            } else if (node.type === "atrule") atRule(measures, node, evidence);
-            else if (node.type === "decl") {
-              sheet.declarations += 1;
-              const custom = node.prop.startsWith("--");
-              const property = custom ? node.prop : node.prop.toLowerCase();
-              const value = node.value.trim();
-              const scope = themeOf(node);
-              if (custom) {
-                const internal = property.startsWith("--tw-");
-                if (internal) sheet.twInternals += 1;
-                else sheet.customProperties += 1;
-                definitions.push({ scope, name: property, raw: value, evidence });
-                if (internal) uses.push({ property, value, scope, evidence });
-              } else uses.push({ property, value, scope, evidence });
-            }
-          });
+          try {
+            root.walk((node) => {
+              const evidence: Evidence = { file: entry.path, line: (node.source?.start?.line ?? 1) + block.line - 1, column: node.source?.start?.column ?? 1 };
+              if (node.type === "rule") {
+                sheet.rules += 1;
+                for (const [, found] of node.selector.matchAll(CLASS)) if (found && found.length <= 120 && HASHED.test(found)) moduleClasses.add(found);
+              } else if (node.type === "atrule") atRule(measures, node, evidence);
+              else if (node.type === "decl") {
+                sheet.declarations += 1;
+                const custom = node.prop.startsWith("--");
+                const property = custom ? node.prop : node.prop.toLowerCase();
+                const value = node.value.trim();
+                // Once per rule: a long selector read for each of its declarations is quadratic.
+                let scope = themes.get(node.parent as object);
+                if (scope === undefined) themes.set(node.parent as object, (scope = themeOf(node)));
+                if (custom) {
+                  const internal = property.startsWith("--tw-");
+                  if (internal) sheet.twInternals += 1;
+                  else sheet.customProperties += 1;
+                  definitions.push({ scope, name: property, raw: value, evidence });
+                  if (internal) uses.push({ property, value, scope, evidence });
+                } else uses.push({ property, value, scope, evidence });
+              }
+            });
+          } catch (error) {
+            sheet.status = "parse_error";
+            limitations.push(`Not fully analysed, ${entry.path} is nested too deeply: ${errorMessage(error).slice(0, 80)}`);
+          }
         }
         sheet.cssModuleClasses = moduleClasses.size;
       }

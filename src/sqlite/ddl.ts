@@ -19,7 +19,7 @@ interface Token {
 }
 
 /** `\u0000` marks a part of the source string that is only known at run time. */
-const TOKEN = /--[^\n]*|\/\*[\s\S]*?(?:\*\/|$)|\s+|("(?:[^"]|"")*"|`(?:[^`]|``)*`|\[[^\]]*\])|('(?:[^']|'')*'?)|(\u0000)|([\p{L}\p{N}_$]+)|([\s\S])/gu;
+const TOKEN = /--[^\n]*|\/\*[\s\S]*?(?:\*\/|$)|\s+|("(?:[^"]|"")*"?|`(?:[^`]|``)*`?|\[[^\]]*\]?)|('(?:[^']|'')*'?)|(\u0000)|([\p{L}\p{N}_$]+)|([\s\S])/gu;
 
 export function tokenize(sql: string): Token[] {
   const tokens: Token[] = [];
@@ -66,12 +66,14 @@ class Cursor {
 
   /** An identifier, without its schema prefix. Null when it is computed or missing. */
   name(): string | null {
-    const token = this.peek();
-    if (!token || token.type === "punctuation" || token.type === "gap") return null;
-    this.at += 1;
-    // `users_{…}` is not the name of a table.
-    if (this.peek()?.type === "gap") return null;
-    return this.punctuation(".") ? this.name() : token.text;
+    for (;;) {
+      const token = this.peek();
+      if (!token || token.type === "punctuation" || token.type === "gap") return null;
+      this.at += 1;
+      // `users_{…}` is not the name of a table.
+      if (this.peek()?.type === "gap") return null;
+      if (!this.punctuation(".")) return token.text;
+    }
   }
 
   /** The comma-separated parts of a parenthesised list; an unclosed list ends with the text. */
@@ -102,7 +104,7 @@ function column(tokens: readonly Token[]): Column | null {
     if (token.text === "(") depth += 1;
     else if (token.text === ")") depth -= 1;
     else if (token.text === ";" || type.length > 60) break;
-    type += token.type === "punctuation" || type.endsWith("(") || type === "" ? token.text : ` ${token.text}`;
+    type += token.type === "punctuation" || type.endsWith("(") || type.endsWith(",") || type === "" ? token.text : ` ${token.text}`;
   }
   return { name: first.text, type };
 }
@@ -122,8 +124,9 @@ function create(cursor: Cursor): Statement | null {
   if (what === "index") {
     if (!cursor.word("on")) return null;
     const table = cursor.name();
+    if (table === null) return null;
     const columns = cursor.list().map((part) => (part[0]?.type === "punctuation" || part[1]?.text === "(" ? "(expression)" : (part[0] as Token).text));
-    return table === null ? null : { kind: "create-index", index: name, table, columns, unique };
+    return { kind: "create-index", index: name, table, columns, unique };
   }
   if (virtual) {
     if (!cursor.word("using")) return null;
@@ -136,6 +139,8 @@ function create(cursor: Cursor): Statement | null {
       .map((part) => ({ name: (part[0] as Token).text, type: "" }));
     return { kind: "virtual-table", table: name, module, columns };
   }
+  // Prose such as "could not create table users" has neither a column list nor AS.
+  if (cursor.peek()?.text !== "(" && !cursor.word("as")) return null;
   return { kind: "create-table", table: name, columns: cursor.list().map(column).filter((item): item is Column => item !== null) };
 }
 
@@ -146,7 +151,7 @@ function alter(cursor: Cursor): Statement | null {
   if (table === null) return null;
   const rest = (): Token[] => {
     const tokens: Token[] = [];
-    for (let token = cursor.peek(); token && token.text !== ";"; token = cursor.peek()) {
+    for (let token = cursor.peek(); token && token.text !== ";" && tokens.length < 100; token = cursor.peek()) {
       tokens.push(token);
       cursor.at += 1;
     }
