@@ -1,0 +1,9 @@
+node_modules/
+dist/
+coverage/
+*.log
+.DS_Store
+# Analysis output of third-party software never belongs in this repository.
+/analysis/
+/out/
+*.asar

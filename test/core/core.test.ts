@@ -1,0 +1,73 @@
+import assert from "node:assert/strict";
+import { mkdir, symlink } from "node:fs/promises";
+import path from "node:path";
+import { test } from "node:test";
+import { isInside, resolveReadable, resolveWritable } from "../../src/core/policy.ts";
+import { excerpt, looksLikeSecret, redact, redactDeep } from "../../src/core/redact.ts";
+import { openSource } from "../../src/core/source.ts";
+import { applyView, outline } from "../../src/core/view.ts";
+import { packAsar, tempDir, writeTree } from "../support/fixtures.ts";
+
+test("read and write roots hold, links included", async (t) => {
+  const root = await tempDir(t);
+  await writeTree(root, { "in/a.txt": "a", "out/b.txt": "b" });
+  await symlink(path.join(root, "out"), path.join(root, "in", "door"), "junction");
+  const allowed = path.join(root, "in");
+  const policy = { readRoots: [allowed], writeRoots: [allowed] };
+  assert.equal(await resolveReadable(policy, path.join(allowed, "a.txt")), path.join(allowed, "a.txt"));
+  for (const outside of [path.join(root, "out", "b.txt"), path.join(allowed, "..", "out", "b.txt"), path.join(allowed, "door", "b.txt")]) {
+    await assert.rejects(resolveReadable(policy, outside), { code: "outside_roots" }, outside);
+  }
+  assert.equal(await resolveWritable(policy, path.join(allowed, "new", "x.json")), path.join(allowed, "new", "x.json"));
+  await assert.rejects(resolveWritable(policy, path.join(allowed, "door", "x.json")), { code: "outside_roots" });
+  await assert.rejects(resolveWritable({ readRoots: [], writeRoots: [] }, path.join(allowed, "x")), { code: "outside_roots" });
+});
+
+test("isInside does not confuse sibling names", () => {
+  assert.ok(isInside(path.resolve("/a/b"), path.resolve("/a/b/..c")));
+  assert.ok(!isInside(path.resolve("/a/b"), path.resolve("/a/bc")));
+  assert.ok(!isInside(path.resolve("/a/b"), path.resolve("/a")));
+});
+
+test("secrets do not leave the toolkit", () => {
+  const token = `ghp_${"a1B2".repeat(9)}`;
+  assert.equal(redact(`x ${token} y`), "x [redacted] y");
+  assert.equal(redact("postgres://user:hunter2@host/db"), "postgres://[redacted]@host/db");
+  assert.equal(redact('apiKey: "abcdefgh1234"'), 'apiKey: "[redacted]"');
+  assert.equal(redact("Copy the meeting token to share"), "Copy the meeting token to share");
+  assert.deepEqual(redactDeep({ a: [token], n: 1 }), { a: ["[redacted]"], n: 1 });
+  assert.ok(looksLikeSecret("Zx81kQp0LmN4vB7cT2yH9wRe"));
+  assert.ok(!looksLikeSecret("open-settings-window-from-tray-2"));
+  assert.ok(!looksLikeSecret("NotificationPreferencesPanel"));
+  assert.equal(excerpt("a  b\nc", 80), "a b c");
+  assert.equal(excerpt("x".repeat(100), 10), `${"x".repeat(9)}…`);
+});
+
+test("views pick, filter and page", () => {
+  const data = { rows: [{ n: "One" }, { n: "two" }, { n: "ONE more" }], "a/b": 1 };
+  assert.deepEqual(applyView(data, { pointer: "/rows", contains: "one", limit: 1 }), { value: [{ n: "One" }], page: { total: 3, matched: 2, offset: 0, returned: 1, nextOffset: 1 } });
+  assert.equal(applyView(data, { pointer: "/rows", offset: 2 }).page?.nextOffset, null);
+  assert.equal(applyView(data, { pointer: "/a~1b" }).value, 1);
+  assert.throws(() => applyView(data, { pointer: "/nope" }), /Available: rows/);
+  assert.throws(() => applyView(data, { pointer: "/constructor" }), { code: "bad_pointer" });
+  assert.throws(() => applyView(data, { limit: 1 }), { code: "not_a_list" });
+  assert.deepEqual(outline(data), { rows: "list of 3", "a/b": 1 });
+});
+
+test("a source reads archives, installs and directories alike", async (t) => {
+  const root = await tempDir(t);
+  const files = { "package.json": "{}", "lib/a.js": "1" };
+  await writeTree(root, { "x.asar": packAsar(files), "app/resources/app.asar": packAsar(files) });
+  await writeTree(path.join(root, "dir"), files);
+  await mkdir(path.join(root, "elsewhere"));
+  await symlink(path.join(root, "elsewhere"), path.join(root, "dir", "loop"), "junction");
+  for (const [target, kind] of [["x.asar", "asar"], ["app", "asar"], ["dir", "directory"]] as const) {
+    const source = await openSource({ readRoots: [root], writeRoots: [] }, path.join(root, target));
+    assert.equal(source.kind, kind);
+    assert.deepEqual(source.files.map((file) => file.path).sort(), ["lib/a.js", "package.json"]);
+    assert.equal(await source.readText("lib/a.js"), "1");
+    await assert.rejects(source.read("../x.asar"), { code: "not_found" });
+    if (target === "dir") assert.deepEqual(source.problems, ["Link not followed: loop"]);
+    await source.close();
+  }
+});
