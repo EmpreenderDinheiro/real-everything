@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { writeFile } from "node:fs/promises";
+import { readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { test } from "node:test";
 import { z } from "zod";
@@ -101,4 +101,21 @@ test("the name of an archive is not a change", async (t) => {
   const { data, limitations } = (await operations.find((operation) => operation.name === "app.diff")!.run({ before: path.join(root, "c.asar"), after: path.join(root, "d.asar") }, context)) as { data: any; limitations: string[] };
   assert.ok(Object.values(data.changes).every((list) => (list as unknown[]).length === 0));
   assert.ok(limitations.includes("both: electron.runtime did not run: it needs an installed application, not an archive."));
+});
+
+test("files whose names are hidden are still told apart", async (t) => {
+  const root = await tempDir(t);
+  const names = ["a", "b", "c"].map((letter) => `img/token=${`${letter}1B2`.repeat(9)}.js`);
+  const files = (bodies: string[]) => Object.fromEntries(bodies.map((body, index) => [names[index]!, body]));
+  await writeTree(root, { "old.asar": pack("1", [], files(["1", "22", "333"])), "new.asar": pack("1", [], files(["1", "4444"])) });
+  const at = (name: string): string => path.join(root, name);
+  await runOperation(snapshot!, { target: at("old.asar") }, context, { view: {}, outputFile: at("old.json") });
+  const saved = await readFile(at("old.json"), "utf8");
+  assert.ok(names.every((name) => !saved.includes(name)));
+  for (const before of ["old.asar", "old.json"]) {
+    const { files: found } = (await compare(at(before), at("new.asar"))).data;
+    assert.deepEqual([found.added.length, found.removed.map((file: any) => file.size), found.changed.map((file: any) => [file.before, file.after])], [0, [3], [[2, 4]]]);
+  }
+  await writeFile(at("huge.json"), `[${"{},".repeat(3_000_001)}{}]`);
+  await assert.rejects(compare(at("huge.json"), at("new.asar")), { code: "too_large" });
 });

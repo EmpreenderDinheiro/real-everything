@@ -4,7 +4,7 @@ import path from "node:path";
 import { pipeline } from "node:stream/promises";
 import { z } from "zod";
 import { type Operation, type OperationContext, defineOperation } from "../core/operation.ts";
-import { redactDeep } from "../core/redact.ts";
+import { redact, redactDeep } from "../core/redact.ts";
 import { type SourceFile, listFiles, readTarget, withSource } from "../core/source.ts";
 import { RevError, errorMessage } from "../core/types.ts";
 import { VERSION } from "../core/version.ts";
@@ -34,6 +34,7 @@ type FileList = z.output<typeof fileList>;
 const HASHED_AT_ONCE = 4;
 const MAX_UNREAD_LISTED = 5;
 const MAX_SNAPSHOT_BYTES = 64 * 1024 * 1024;
+const MAX_SNAPSHOT_VALUES = 3_000_000;
 const MAX_CHANGES = 10_000;
 /** Describes the program around an archive, so an archive on its own has none. */
 const NEEDS_INSTALLATION = "electron.runtime";
@@ -50,6 +51,12 @@ export function stableName(file: string): string {
     const isName = /^[\d_-]+$/.test(hash) || /^\d+x\d+$/.test(hash) || /^(?:[a-z_-]+|[A-Z_-]+|[A-Z]?[a-z]{2,}(?:[A-Z][a-z]{2,})*)$/.test(hash);
     return isName ? whole : "";
   });
+}
+
+/** Two names that look like secrets would both be cut to the same text, and one file be taken for the other. */
+function distinctName(file: string): string {
+  const shown = redact(file);
+  return shown === file ? file : `${shown} (${createHash("sha256").update(file).digest("hex").slice(0, 8)})`;
 }
 
 async function hashFiles(files: readonly SourceFile[], digest: (file: string) => Promise<string>, limitations: string[]): Promise<FileList> {
@@ -69,7 +76,7 @@ async function hashFiles(files: readonly SourceFile[], digest: (file: string) =>
   await Promise.all(Array.from({ length: HASHED_AT_ONCE }, worker));
   limitations.push(...unread.slice(0, MAX_UNREAD_LISTED));
   if (unread.length > MAX_UNREAD_LISTED) limitations.push(`${unread.length - MAX_UNREAD_LISTED} more files were not hashed, so only their size is compared.`);
-  return files.map((file) => ({ path: file.path, size: file.size, sha256: digests.get(file.path) ?? null }));
+  return files.map((file) => ({ path: distinctName(file.path), size: file.size, sha256: digests.get(file.path) ?? null }));
 }
 
 async function hashOnDisk(file: string): Promise<string> {
@@ -185,7 +192,7 @@ function groups(files: FileList, key: (file: FileList[number]) => string): Map<s
 /** What could not be seen on one side can look like a change, so it comes first; what holds for both sides comes last. */
 function joinLimitations(before: readonly string[], after: readonly string[]): string[] {
   const [left, right] = [new Set(before), new Set(after)];
-  const failed = (text: string): boolean => /did not run|could not|not hashed|not analysed|failed/i.test(text);
+  const failed = (text: string): boolean => /did not run|could not|not hashed|not analysed|failed|\bonly \d+ of\b|stops? at/i.test(text);
   const only = [...[...left].filter((text) => !right.has(text)).map((text) => ({ side: "before", text })), ...[...right].filter((text) => !left.has(text)).map((text) => ({ side: "after", text }))];
   const lines = (list: typeof only): string[] => {
     const [a, b] = ["before", "after"].map((side) => list.filter((item) => item.side === side).map((item) => `${side}: ${item.text}`)) as [string[], string[]];
@@ -202,6 +209,10 @@ export function snapshotOperations(sections: readonly Operation[]): Operation[] 
     // A saved snapshot has been redacted, so a fresh one is too: otherwise the difference would be the redaction.
     if (!/\.json$/i.test(input)) return redactDeep(await takeSnapshot(context, input, sections)) as Snapshot;
     const { bytes } = await readTarget(context.policy, input, MAX_SNAPSHOT_BYTES);
+    // Counted first, because millions of tiny values need far more memory than their text.
+    let values = 0;
+    for (const byte of bytes) if (byte === 0x2c) values += 1;
+    if (values > MAX_SNAPSHOT_VALUES) throw new RevError("too_large", `${input} holds more than ${MAX_SNAPSHOT_VALUES} values.`);
     let value: unknown;
     try {
       value = JSON.parse(bytes.toString("utf8"));
