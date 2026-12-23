@@ -1,12 +1,14 @@
+import { z } from "zod";
 import { RevError } from "./types.ts";
 
 /** Narrows a large result: pick a part by JSON pointer, keep matching rows, then page. */
-export interface View {
-  pointer?: string | undefined;
-  contains?: string | undefined;
-  offset?: number | undefined;
-  limit?: number | undefined;
-}
+export const viewSchema = z.strictObject({
+  pointer: z.string().optional().describe("JSON pointer into the result, for example /entries"),
+  contains: z.string().optional().describe("Keep only list rows whose JSON contains this text, ignoring case"),
+  offset: z.int().min(0).optional().describe("Rows to skip"),
+  limit: z.int().min(1).optional().describe("Rows to return at most"),
+});
+export type View = z.output<typeof viewSchema>;
 
 export interface Page {
   value: unknown;
