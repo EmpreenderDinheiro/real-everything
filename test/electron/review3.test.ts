@@ -70,3 +70,34 @@ test("counts names taken as parameters or handed on by export getters", async ()
   const { limitations } = await analyseIpc(app(code));
   assert.ok(limitations.some((text) => /^2 uses of names such as/.test(text)), limitations.join("\n"));
 });
+
+test("constants that spread each other many times do not multiply the work", async () => {
+  const levels = Array.from({ length: 9 }, (_, level) => `const a${level}={${`...a${level + 1},`.repeat(400)}};`).reverse().join("");
+  const start = performance.now();
+  const { data } = await analyseSurface(app(`${electron}const a9={x:1};${levels}new W({...a0,webPreferences:{sandbox:false}})`));
+  assert.ok(performance.now() - start < 10_000);
+  assert.deepEqual(data.securityFindings.map((finding) => finding.confidence), ["confirmed"]);
+  const wide = `const b={${Array.from({ length: 3000 }, (_, key) => `k${key}:1`).join()}};${Array.from({ length: 3000 }, (_, index) => `const c${index}={...b};`).join("")}`;
+  await analyseSurface(app(`${electron}${wide}new W({webPreferences:{sandbox:false},${Array.from({ length: 3000 }, (_, index) => `...c${index}`).join()}})`));
+  assert.ok(performance.now() - start < 20_000);
+});
+
+test("a key that cannot be read may replace the preferences before it", async () => {
+  const confidence = async (options: string) => (await analyseSurface(app(`${electron}new W(${options})`))).data.securityFindings.map((finding) => finding.confidence);
+  assert.deepEqual(await confidence("{ webPreferences: { sandbox: false }, [k]: v }"), ["inferred"]);
+  assert.deepEqual(await confidence('{ webPreferences: { sandbox: false }, ["width"]: 1 }'), ["confirmed"]);
+});
+
+test("a window that an inner function replaces is shared", async () => {
+  const { data } = await analyseSurface(app(`${electron}(() => { let w = new W({ width: 1 }); function s() { w = new W({ width: 2 }) } s(); w.setTitle("x") })()`));
+  assert.deepEqual(data.windows.map((window) => window.calls.map((call) => call.shared)), [[true], [true]]);
+});
+
+test("reads chunks assigned as one object, and counts ES module chunks that are left out", async () => {
+  const main = 'var e={298:e=>{e.exports=require("electron")}};function n(r){var a={exports:{}};return e[r].call(a.exports,a,a.exports,n),a.exports}';
+  const table = "{7:(e,t,n)=>{const r=n(298);r.dialog.showOpenDialog({})}}";
+  const whole = await analyseSurface(app(main, { "7.js": `module.exports={ids:[7],modules:${table}};` }));
+  assert.deepEqual(whole.data.dialogs.map((dialog) => dialog.method), ["showOpenDialog"]);
+  const es = await analyseSurface(app(main, { "7.mjs": `export const __webpack_ids__=[7];export const __webpack_modules__=${table};` }));
+  assert.ok(es.limitations.some((text) => /^1 webpack chunks in ES module form/.test(text)), es.limitations.join("\n"));
+});
