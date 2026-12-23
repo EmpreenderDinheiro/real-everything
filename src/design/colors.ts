@@ -18,8 +18,15 @@ function amount(text: string, full: number): number {
   return text.endsWith("%") ? (Number(text.slice(0, -1)) / 100) * full : Number(text);
 }
 
+const DEGREES = new Map([["deg", 1], ["grad", 0.9], ["rad", 180 / Math.PI], ["turn", 360]]);
+
+function degrees(text: string): number {
+  const unit = /(?:deg|grad|rad|turn)$/.exec(text)?.[0];
+  return unit ? Number(text.slice(0, -unit.length)) * (DEGREES.get(unit) as number) : Number(text === "none" ? 0 : text);
+}
+
 function hslToHex(parts: readonly string[], alpha: number): string | null {
-  const hue = ((Number.parseFloat(parts[0] as string) % 360) + 360) % 360;
+  const hue = ((degrees(parts[0] as string) % 360) + 360) % 360;
   const saturation = Number.parseFloat(parts[1] as string) / 100;
   const light = Number.parseFloat(parts[2] as string) / 100;
   const channel = (n: number): number => {

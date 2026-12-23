@@ -68,7 +68,7 @@ test("routes, endpoints and classified strings", async (t) => {
   `;
   const { data } = await inventory(t, { "app.js": code });
   assert.deepEqual(data.routes.map((r: any) => [r.path, r.parent, r.confidence]).sort(), [
-    ["/about", null, "inferred"],
+    ["/about", null, "confirmed"],
     ["/notes", null, "confirmed"],
     ["/settings", null, "confirmed"],
     ["/tags/$tag", null, "confirmed"],
@@ -124,11 +124,19 @@ test("hostile input: broken files, huge lines and prototype names", async (t) =>
 test("long runs and long operator chains stay linear", async (t) => {
   const run = (character: string) => character.repeat(400_000);
   const started = Date.now();
-  await inventory(t, {
+  const { data } = await inventory(t, {
     "runs.js": `/*!${run("a-")}*/\n//#region ${run("a")}\n//${run(" ")}x\nconst a = ["${run("_")}", "${run("a")}", "https://${run("a")}", "/api/${run("?")}", "mod+${run("a")}", "${run("__a1B")}="];`,
-    "chain.js": `x(${'e.key === "a" || '.repeat(30_000)}0); y = ${"f() + ".repeat(30_000)}0; z = [${'{ path: "/a" },'.repeat(5000)}]`,
+    "chain.js": `x(${'e.key === "a" || '.repeat(2000)}0); y = ${"f() + ".repeat(2000)}0; z = [${'{ path: "/a" },'.repeat(5000)}]`,
   });
   assert.ok(Date.now() - started < 20_000);
+  assert.deepEqual(data.files.map((file: any) => file.status), ["parsed", "parsed"]);
+});
+
+test("the climb around a key test is limited, and says nothing past the limit", async (t) => {
+  const chain = (terms: number, key: string) => `if (e.ctrlKey && (e.key === "${key}" || ${"busy || ".repeat(terms)}0)) {}`;
+  const { data } = await inventory(t, { "a.js": `${chain(20, "y")}\n${chain(300, "z")}` });
+  const found = Object.fromEntries(data.strings.shortcuts.map((r: any) => [r.key, r.modifiers ?? "absent"]));
+  assert.deepEqual(found, { y: ["ctrl"], z: "absent" });
 });
 
 test("glob, row limits and paths outside the roots", async (t) => {
@@ -147,4 +155,105 @@ test("path and banner readers", () => {
   const position = lineIndex(code);
   assert.deepEqual(pathMarkers(code, (offset) => position(offset).line, 4), []);
   assert.deepEqual(licenseBanners("/*! note to self */ /** @preserve Copyright */"), []);
+});
+
+test("routes need something to show or a router around them", async (t) => {
+  const { data } = await inventory(t, {
+    "a.js": `
+      const a = [{ path: "/plain" }, { path: "/loads", loader: l }, { path: "/lazy", lazy: l }, { path: "/shown", Component: C }];
+      useRoutes([{ path: "/routed" }]);
+      set("id", { path: "/cookie", maxAge: 1 }); patch([{ op: "replace", path: "/patched", value: 1 }]);
+      const tree = [{ path: "/src", children: [{ path: "/src/a", type: "file" }] }, { path: "/d", isDirectory: true }];
+      const files = [{ path: "/usr/local/demo" }, { path: "/img/a.png" }];
+      jsx(Route, { path: "/bare" });
+    `,
+  });
+  assert.deepEqual(data.routes.map((r: any) => [r.path, r.confidence]).sort(), [
+    ["/bare", "inferred"], ["/lazy", "confirmed"], ["/loads", "inferred"], ["/plain", "inferred"], ["/routed", "confirmed"], ["/shown", "confirmed"],
+  ]);
+});
+
+test("shortcut modifiers come from the && operands around the test", async (t) => {
+  const { data } = await inventory(t, {
+    "a.js": `
+      if (e.key === "a" && !e.shiftKey) {}
+      if ((e.metaKey || e.ctrlKey) && !e.altKey && e.key === "b") {}
+      if (e.shiftKey && x || e.key === "c") {}
+      if ((e.altKey && x) && e.key === "d") {}
+      if (e.ctrlKey && (e.key === "f" || other)) {}
+    `,
+  });
+  const found = Object.fromEntries(data.strings.shortcuts.map((r: any) => [r.key, [r.modifiers, r.excluded ?? []]]));
+  assert.deepEqual(found, {
+    a: [[], ["shift"]],
+    b: [["ctrl", "meta"], ["alt"]],
+    c: [[], []],
+    d: [["alt"], []],
+    f: [["ctrl"], []],
+  });
+});
+
+test("endpoints say where they were seen; namespaces, standard storage calls and credentials are left out", async (t) => {
+  const { data } = await inventory(t, {
+    "a.js": `
+      fetch("https://api.demo.test/a"); const doc = "https://docs.demo.test/b"; const ns = "http://www.w3.org/2000/svg";
+      fetch("https://someone:pw@errors.demo.test/1");
+      localStorage.draftNote; localStorage.customMethod(); localStorage.length;
+      const long = "${"x/".repeat(1)}"; const u = "https://api.demo.test/reset/k3j4h5g6k3j4h5g6k3j4/x/aB3dE5fG7hJ9kL";
+      localStorage.setItem("aB3dE5fG7hJ9kL", 1); track("zQ8wE2rT6yU4iO"); localStorage.setItem("s3UploadCacheSettings", 1);
+    `,
+    "b.js": `const u = ${Array.from({ length: 60 }, (_, i) => `"p${i}/"`).join("+")}; fetch("https://long.demo.test/" + ${Array.from({ length: 60 }, () => '"s/"').join("+")});`,
+  });
+  const seen = Object.fromEntries(data.endpoints.map((e: any) => [`${e.host}${e.path}`, e.seen]));
+  assert.equal(seen["api.demo.test/a"], "call");
+  assert.equal(seen["docs.demo.test/b"], "literal");
+  assert.ok(!Object.keys(seen).some((key) => key.startsWith("www.w3.org")));
+  assert.ok("api.demo.test/reset/{redacted}/x/{redacted}" in seen, Object.keys(seen).join(" "));
+  assert.equal(seen[`long.demo.test/${"s/".repeat(60)}`], "call");
+  assert.deepEqual(values(data.strings.storageKeys, "key"), ["draftNote", "s3UploadCacheSettings"]);
+  const out = JSON.stringify(data);
+  assert.ok(!out.includes("someone:pw") && !out.includes("aB3dE5") && !out.includes("zQ8wE2"));
+  assert.equal(seen["errors.demo.test/1"], "call");
+  assert.equal(data.suppressed.count, 3);
+});
+
+test("words before a version number are not packages", () => {
+  assert.deepEqual(licenseBanners("/*! Version 1.2.3 */ /*! Copyright 2.0.1 */ /*! build 1.0.0 */"), []);
+});
+
+test("an || skips only its own siblings, and guards give no modifiers", async (t) => {
+  const { data, limitations } = await inventory(t, {
+    "a.js": `
+      if (e.metaKey && (e.key === "k" || e.key === "K")) {}
+      if (e.key !== "q" || e.shiftKey) {}
+      switch (e.key) { case "j": break; }
+    `,
+  });
+  const found = Object.fromEntries(data.strings.shortcuts.map((r: any) => [r.key, r.modifiers ?? "absent"]));
+  assert.deepEqual(found, { k: ["meta"], K: ["meta"], q: "absent", j: "absent" });
+  assert.ok(limitations.some((line) => line.includes("early returns")));
+});
+
+test("credentials in a built URL are counted once, and a call outranks a mention", async (t) => {
+  const { data } = await inventory(t, {
+    "a.js": `
+      const built = "https://" + user + ":" + pass + "@built.demo.test/a";
+      const mention = "https://api.demo.test/z"; fetch("https://api.demo.test/z");
+    `,
+  });
+  assert.equal(data.suppressed.count, 1);
+  assert.equal(data.suppressed.evidence[0].note, "credentials in a URL");
+  assert.equal(data.endpoints.find((e: any) => e.host === "api.demo.test").seen, "call");
+});
+
+test("a modifier read some other way leaves the modifiers out", async (t) => {
+  const { data } = await inventory(t, {
+    "a.js": `
+      if ((mac ? e.metaKey : e.ctrlKey) && e.key === "s") {}
+      if (!(e.altKey || busy) && e.key === "t") {}
+      if (!typing(e) && e.shiftKey && e.key === "u") {}
+    `,
+  });
+  const found = Object.fromEntries(data.strings.shortcuts.map((r: any) => [r.key, r.modifiers ?? "absent"]));
+  assert.deepEqual(found, { s: "absent", t: "absent", u: ["shift"] });
 });

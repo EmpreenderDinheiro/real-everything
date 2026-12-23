@@ -8,7 +8,7 @@ import { looksLikeSecret } from "../core/redact.ts";
 import { type AppSource, withSource } from "../core/source.ts";
 import { type Evidence, errorMessage } from "../core/types.ts";
 import { MODULE_PATH, type PathMarker, isPackageName, licenseBanners, packageOfPath, pathMarkers } from "./modules.ts";
-import { type Node, type ParsedFile, isJavaScript, lineIndex, parseFile } from "./parse.ts";
+import { type Node, childrenOf, type ParsedFile, isJavaScript, lineIndex, parseFile } from "./parse.ts";
 import { propertyName } from "./program.ts";
 import { GAP, calleeName, dotted, keyName, literalText, properties, traverse } from "./traverse.ts";
 
@@ -29,7 +29,6 @@ interface RouteRow {
   parent: string | null;
   kind: "object" | "jsx" | "create-route";
   confidence: "confirmed" | "inferred";
-  keys: string[];
 }
 
 interface EndpointRow {
@@ -39,6 +38,8 @@ interface EndpointRow {
   path: string;
   query: string[];
   methods: string[];
+  /** `call`: the argument of a request function. `literal`: a URL written in the code, which may never be requested. */
+  seen: "call" | "literal";
 }
 
 const CATEGORIES = ["ui", "analyticsEvents", "featureFlags", "storageKeys", "environment", "errorCodes", "shortcuts"] as const;
@@ -90,7 +91,24 @@ function show(text: string, max = 80): string | null {
   return printable(text.replaceAll(GAP, "{…}"), max);
 }
 
+/**
+ * Short random tokens pass the general test, which starts at 24 characters. A run of 12 or more letters and digits that
+ * keeps changing between lower case, upper case and digits is one; words in camel case change far less.
+ */
+function isShortToken(text: string): boolean {
+  return (text.match(/[A-Za-z0-9]{12,}/g) ?? []).some((run) => {
+    if (!/[a-z]/.test(run) || !/[A-Z]/.test(run) || !/\d\D+\d/.test(run)) return false;
+    // A capital followed by small letters starts a word and is not counted.
+    const changes = run.match(/[a-z](?=[A-Z0-9])|[A-Z](?=\d)|\d(?=[A-Za-z])/g)?.length ?? 0;
+    return changes / (run.length - 1) >= 0.4;
+  });
+}
+
+const isSecret = (text: string): boolean => looksLikeSecret(text) || isShortToken(text);
+
 function addString(facts: Facts, category: Category, text: string, fields: Record<string, unknown>, field: string, evidence: Evidence): void {
+  // Longer secrets are already counted where literals are visited.
+  if ((category === "storageKeys" || category === "analyticsEvents") && isShortToken(text) && !looksLikeSecret(text)) return suppress(facts, evidence);
   const value = show(text, 100);
   if (value === null || value === "") return;
   facts.strings[category].add(`${JSON.stringify(fields)}${value}`, { [field]: value, ...fields }, evidence);
@@ -156,7 +174,9 @@ function cleanPath(text: string): string {
       const plain = segment.replaceAll(GAP, "{…}");
       if (/^\d{4,}$|^[0-9a-f]{8}-[0-9a-f-]{27}$|^[0-9a-f]{16,}$/i.test(plain)) return "{id}";
       const mixed = plain.length >= 16 && /\d/.test(plain) && /[a-z]/.test(plain) && /[A-Z]/.test(plain);
-      return mixed || looksLikeSecret(plain) ? "{redacted}" : plain;
+      if (mixed || isSecret(plain)) return "{redacted}";
+      // A long run of lower case and digits, or a very long one of letters alone, is a token rather than a word.
+      return (/^[a-z0-9]{16,}$/.test(plain) && /\d/.test(plain) && /[a-z]/.test(plain)) || /^[a-z0-9]{32,}$/.test(plain) ? "{redacted}" : plain;
     })
     .join("/");
 }
@@ -166,15 +186,15 @@ function queryNames(query: string): string[] {
   return [...new Set(names.filter((name) => /^[\w.[\]-]{1,40}$/.test(name) && !looksLikeSecret(name)))].slice(0, 40);
 }
 
-function endpointOf(facts: Facts, text: string, kind: EndpointRow["kind"] | null, evidence: Evidence, method: string | null = null): void {
+function endpointOf(facts: Facts, text: string, kind: EndpointRow["kind"] | null, evidence: Evidence, method: string | null = null, seen: EndpointRow["seen"] = "literal", counted = false): void {
   if (text.length > 2000) return;
-  let row: Omit<EndpointRow, "kind" | "methods">;
+  let row: Omit<EndpointRow, "kind" | "methods" | "seen">;
   const url = URL_TEXT.exec(text);
   if (url) {
     const scheme = (url[1] as string).toLowerCase();
     const authority = url[2] as string;
     const at = authority.lastIndexOf("@");
-    if (at >= 0) suppress(facts, { ...evidence, note: "credentials in a URL" });
+    if (at >= 0 && !counted) suppress(facts, { ...evidence, note: "credentials in a URL" });
     const host = authority.slice(at + 1).replaceAll(GAP, "{…}").toLowerCase();
     if (host === "" || !/^(?:[a-z0-9._-]|\{…\})+(?::(?:\d+|\{…\}))?$|^\[[0-9a-f:]+\](?::\d+)?$/.test(host) || NAMESPACE_HOSTS.has(host) || looksLikeSecret(host)) return;
     kind ??= scheme.startsWith("ws") ? "websocket" : "http";
@@ -185,21 +205,41 @@ function endpointOf(facts: Facts, text: string, kind: EndpointRow["kind"] | null
     kind ??= "http";
     row = { scheme: null, host: null, path: cleanPath(relative[1] as string).slice(0, 200), query: queryNames(relative[2] ?? "") };
   }
-  const stored = facts.endpoints.add(`${kind} ${row.scheme} ${row.host} ${row.path}`, { kind, ...row, methods: [] }, evidence);
+  const stored = facts.endpoints.add(`${kind} ${row.scheme} ${row.host} ${row.path}`, { kind, ...row, methods: [], seen }, evidence);
+  if (seen === "call") stored.seen = "call";
   if (method && /^[A-Za-z]{3,7}$/.test(method) && !stored.methods.includes(method.toUpperCase())) stored.methods.push(method.toUpperCase());
   for (const name of row.query) if (stored.query.length < 40 && !stored.query.includes(name)) stored.query.push(name);
 }
 
 const ROUTE_KEYS = ["element", "component", "Component", "children", "lazy", "loader", "action", "errorElement"];
+/** Keys that say what a route shows; only these, or a router call around the object, make it certain. */
+const VIEW_KEYS = ["element", "component", "Component", "lazy"];
+const ROUTER_CALL = /^(?:createBrowserRouter|createHashRouter|createMemoryRouter|createStaticRouter|createRouter|createRoute|createFileRoute|createLazyFileRoute|useRoutes|createRoutesFromElements|VueRouter|forRoot|forChild)$/;
+const FILE_KEYS = ["isDirectory", "isFile", "isDir", "size", "mtime", "modifiedAt"];
+const COOKIE_KEYS = ["maxAge", "expires", "httpOnly", "secure", "sameSite", "domain"];
 
-function addRoute(facts: Facts, routes: Map<Node, string>, ancestors: readonly Node[], node: Node, text: string, kind: RouteRow["kind"], keys: string[], evidence: Evidence): void {
+/** Cookie options, JSON patch operations and file tree entries also have a `path` that starts with a slash. */
+function isOtherPath(values: ReadonlyMap<string, Node>): boolean {
+  if (COOKIE_KEYS.some((key) => values.has(key)) || /^(?:add|remove|replace|move|copy|test)$/.test(literalText(values.get("op")) ?? "")) return true;
+  const isEntry = (entry: ReadonlyMap<string, Node>): boolean => FILE_KEYS.some((key) => entry.has(key)) || /^(?:file|directory|folder|dir)$/.test(literalText(entry.get("type")) ?? "");
+  if (isEntry(values)) return true;
+  const children = values.get("children");
+  return children?.type === "ArrayExpression" && children.elements.some((child) => child?.type === "ObjectExpression" && isEntry(properties(child)));
+}
+
+function addRoute(facts: Facts, routes: Map<Node, string>, ancestors: readonly Node[], node: Node, text: string, kind: RouteRow["kind"], confirmed: boolean, evidence: Evidence): void {
   const value = show(cleanPath(text), 160);
   if (value === null) return;
   let parent: string | null = null;
-  for (let index = ancestors.length - 1; index >= Math.max(0, ancestors.length - MAX_UP) && parent === null; index -= 1) parent = routes.get(ancestors[index] as Node) ?? null;
+  let routed = false;
+  for (let index = ancestors.length - 1; index >= Math.max(0, ancestors.length - MAX_UP); index -= 1) {
+    const ancestor = ancestors[index] as Node;
+    parent ??= routes.get(ancestor) ?? null;
+    routed ||= (ancestor.type === "CallExpression" || ancestor.type === "NewExpression") && ROUTER_CALL.test(calleeName(ancestor.callee) ?? "");
+  }
   routes.set(node, value);
-  const confidence = keys.length > 0 || kind === "create-route" ? "confirmed" : "inferred";
-  facts.routes.add(`${kind} ${parent} ${value}`, { path: value, parent, kind, confidence, keys }, evidence);
+  const confidence = confirmed || routed ? "confirmed" : "inferred";
+  facts.routes.add(`${kind} ${parent} ${value}`, { path: value, parent, kind, confidence }, evidence);
 }
 
 /* ---- the walk ---- */
@@ -218,6 +258,79 @@ function isJsx(node: Node & { type: "CallExpression" }): boolean {
   const name = calleeName(node.callee);
   if (name === "jsx" || name === "jsxs" || name === "jsxDEV" || name === "_jsx" || name === "_jsxs") return true;
   return name === "createElement" && node.arguments.length >= 2 && (node.arguments[1]?.type === "ObjectExpression" || (node.arguments[1]?.type === "Literal" && node.arguments[1].value === null));
+}
+
+const modifierOf = (node: Node): string | null => (node.type === "MemberExpression" ? (/^(meta|ctrl|shift|alt)Key$/.exec(propertyName(node) ?? "")?.[1] ?? null) : null);
+
+/** The modifiers an `||` asks for, when it asks for nothing but modifiers. */
+function eitherModifier(node: Node): string[] | null {
+  const found: string[] = [];
+  const pending = [node];
+  while (pending.length > 0) {
+    const part = pending.pop() as Node;
+    if (part.type === "LogicalExpression" && part.operator === "||") pending.push(part.left, part.right);
+    else {
+      const name = modifierOf(part);
+      if (name === null || found.length > 8) return null;
+      found.push(name);
+    }
+  }
+  return found;
+}
+
+/** Whether a modifier key is read anywhere inside; an operand too large to search counts as if it were. */
+function mentionsModifier(node: Node): boolean {
+  const pending = [node];
+  for (let seen = 0; pending.length > 0; seen += 1) {
+    const part = pending.pop() as Node;
+    if (seen >= 200 || modifierOf(part) !== null) return true;
+    for (const child of childrenOf(part)) pending.push(child);
+  }
+  return false;
+}
+
+/**
+ * Modifiers required, or ruled out, by the operands joined with `&&` to a key test or to a group around it. The other
+ * side of an `||` is another way in, so nothing is taken from it. The list is null when it cannot be told: an operand
+ * reads a modifier in some other way, or the climb was cut short.
+ */
+function modifiersAround(ancestors: readonly Node[], test: Node): { modifiers: string[] | null; excluded: string[] } {
+  const required = new Set<string>();
+  const excluded = new Set<string>();
+  let child = test;
+  let budget = 200;
+  const floor = Math.max(0, ancestors.length - MAX_UP);
+  let unknown = floor > 0 && ancestors.slice(floor - 1).every((ancestor) => ancestor.type === "LogicalExpression");
+  for (let index = ancestors.length - 1; index >= floor; index -= 1) {
+    const ancestor = ancestors[index] as Node;
+    if (ancestor.type !== "LogicalExpression") break;
+    if (ancestor.operator !== "&&") {
+      child = ancestor;
+      continue;
+    }
+    const pending: Node[] = [ancestor.left === child ? ancestor.right : ancestor.left];
+    while (pending.length > 0 && budget-- > 0) {
+      const part = pending.pop() as Node;
+      const name = modifierOf(part);
+      if (name !== null) required.add(name);
+      else if (part.type === "UnaryExpression" && part.operator === "!") {
+        const ruled = modifierOf(part.argument) ?? null;
+        if (ruled !== null) excluded.add(ruled);
+        else unknown ||= mentionsModifier(part);
+      } else if (part.type === "LogicalExpression" && part.operator === "&&") pending.push(part.left, part.right);
+      else {
+        const either = eitherModifier(part);
+        if (either) for (const name of either) required.add(name);
+        else unknown ||= mentionsModifier(part);
+      }
+    }
+    if (budget <= 0) {
+      unknown = true;
+      break;
+    }
+    child = ancestor;
+  }
+  return { modifiers: unknown ? null : [...required].sort(), excluded: [...excluded].sort() };
 }
 
 function analyse(facts: Facts, parsed: ParsedFile, files: ReadonlySet<string>): void {
@@ -275,7 +388,7 @@ function analyse(facts: Facts, parsed: ParsedFile, files: ReadonlySet<string>): 
     const routeTag = type !== undefined && /Route$/.test(dotted(type) ?? "");
     if (pathNode && text !== null && (keys.length > 0 || routeTag)) {
       consumed.add(pathNode);
-      addRoute(facts, routes, ancestors, call, text, "jsx", keys.length > 0 ? keys : ["Route"], at(call));
+      addRoute(facts, routes, ancestors, call, text, "jsx", VIEW_KEYS.some((key) => values.has(key)), at(call));
     }
   };
 
@@ -287,13 +400,17 @@ function analyse(facts: Facts, parsed: ParsedFile, files: ReadonlySet<string>): 
     const text = literalText(pathNode);
     if (!pathNode || text === null || jsxProps.has(node)) return;
     const keys = ROUTE_KEYS.filter((key) => values.has(key));
+    if (isOtherPath(values)) {
+      consumed.add(pathNode);
+      return;
+    }
     const nested = ancestors.slice(-MAX_UP).some((ancestor) => routes.has(ancestor));
     if (values.has("method") || API_PATH.test(text)) {
       consumed.add(pathNode);
       endpointOf(facts, text, null, at(pathNode), literalText(values.get("method")));
     } else if ((text.startsWith("/") && !FILE_PATH.test(text) && !/\s/.test(text)) || (nested && keys.length > 0)) {
       consumed.add(pathNode);
-      addRoute(facts, routes, ancestors, node, text, "object", keys, at(node));
+      addRoute(facts, routes, ancestors, node, text, "object", VIEW_KEYS.some((key) => values.has(key)), at(node));
     }
   };
 
@@ -308,7 +425,9 @@ function analyse(facts: Facts, parsed: ParsedFile, files: ReadonlySet<string>): 
     if (!urlNode || text === null) bump(facts.unresolved, "request URLs");
     else {
       consumed.add(urlNode);
-      endpointOf(facts, text, kind, at(urlNode), method);
+      // A single literal that looks like a secret is also counted where literals are visited.
+      const counted = (urlNode.type === "Literal" || urlNode.type === "TemplateLiteral") && looksLikeSecret(text);
+      endpointOf(facts, text, kind, at(urlNode), method, "call", counted);
     }
   };
 
@@ -328,7 +447,7 @@ function analyse(facts: Facts, parsed: ParsedFile, files: ReadonlySet<string>): 
       const value = literalText(target);
       if (target && value !== null) {
         consumed.add(target);
-        addRoute(facts, routes, ancestors, node, value, "create-route", [name], at(node));
+        addRoute(facts, routes, ancestors, node, value, "create-route", true, at(node));
       }
     }
     if (name === "fetch") request(first, null, second ? literalText(properties(second).get("method")) : null);
@@ -352,33 +471,15 @@ function analyse(facts: Facts, parsed: ParsedFile, files: ReadonlySet<string>): 
     if (/^[A-Za-z_]\w{0,80}$/.test(name)) addString(facts, "environment", name, { source }, "name", evidence);
   };
 
-  const shortcut = (side: Node, value: Node, ancestors: readonly Node[]): void => {
+  const shortcut = (side: Node, value: Node, comparison: Node, ancestors: readonly Node[]): void => {
     if (side.type !== "MemberExpression") return;
     const property = propertyName(side);
     const text = literalText(value);
     if ((property !== "key" && property !== "code") || text === null || !KEY_NAME.test(text)) return;
-    // The modifiers are tested in the same condition as the key.
-    let condition = null as Node | null;
-    for (let index = ancestors.length - 1; index >= Math.max(0, ancestors.length - MAX_UP); index -= 1) {
-      const ancestor = ancestors[index] as Node;
-      if (ancestor.type === "LogicalExpression" || ancestor.type === "UnaryExpression") condition = ancestor;
-      else if (ancestor.type !== "BinaryExpression") break;
-    }
-    const modifiers = new Set<string>();
-    if (condition) {
-      let budget = 200;
-      const pending: Node[] = [condition];
-      while (pending.length > 0 && budget-- > 0) {
-        const part = pending.pop() as Node;
-        if (part.type === "LogicalExpression" || part.type === "BinaryExpression") pending.push(part.left as Node, part.right);
-        else if (part.type === "UnaryExpression") pending.push(part.argument);
-        else if (part.type === "MemberExpression") {
-          const flag = /^(meta|ctrl|shift|alt)Key$/.exec(propertyName(part) ?? "");
-          if (flag) modifiers.add(flag[1] as string);
-        }
-      }
-    }
-    addString(facts, "shortcuts", text === " " ? "Space" : text, { source: `event.${property}`, modifiers: [...modifiers].sort() }, "key", at(value));
+    // Only an equality test says which modifiers go with the key; a `!==` guard or a switch case does not.
+    const known = comparison.type === "BinaryExpression" && comparison.operator.startsWith("=");
+    const { modifiers, excluded } = known ? modifiersAround(ancestors, comparison) : { modifiers: null, excluded: [] };
+    addString(facts, "shortcuts", text === " " ? "Space" : text, { source: `event.${property}`, ...(modifiers ? { modifiers } : {}), ...(excluded.length > 0 ? { excluded } : {}) }, "key", at(value));
   };
 
   traverse(ast, (node, ancestors) => {
@@ -454,15 +555,15 @@ function analyse(facts: Facts, parsed: ParsedFile, files: ReadonlySet<string>): 
         break;
       case "BinaryExpression": {
         if (!/^[!=]==?$/.test(node.operator) || node.left.type === "PrivateIdentifier") break;
-        shortcut(node.left, node.right, ancestors);
-        shortcut(node.right, node.left, ancestors);
+        shortcut(node.left, node.right, node, ancestors);
+        shortcut(node.right, node.left, node, ancestors);
         const code = literalText(node.right);
         if (node.left.type === "MemberExpression" && propertyName(node.left) === "code" && code !== null && CONSTANT.test(code)) addString(facts, "errorCodes", code, {}, "code", at(node));
         break;
       }
       case "SwitchStatement": {
         if (node.discriminant.type !== "MemberExpression") break;
-        for (const item of node.cases) if (item.test) shortcut(node.discriminant, item.test, []);
+        for (const item of node.cases) if (item.test) shortcut(node.discriminant, item.test, node, []);
         break;
       }
       case "Literal":
@@ -598,6 +699,7 @@ export const jsInventory = defineOperation({
       if (facts.webpackNumericModules > 0) limitations.push(`${facts.webpackNumericModules} bundled functions are keyed by number only, so their module paths are unknown.`);
       limitations.push(
         "Static reading of literals only: values built at run time, loaded from a server, or held in variables are missed.",
+        "Shortcut modifiers are read from the && operands around a key test only, and left out where they cannot be told; nested if, switch and early returns are not followed.",
         "Calls are recognised by name (track, fetch, jsx and the like); renamed helpers in minified code are missed, and unrelated functions with these names are included.",
       );
       const strings = Object.fromEntries(CATEGORIES.map((category) => [category, facts.strings[category].list(input.max_strings)])) as Record<Category, unknown[]>;

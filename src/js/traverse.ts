@@ -19,16 +19,25 @@ export function traverse(root: Node, visit: (node: Node, ancestors: readonly Nod
 export const GAP = "\u0000";
 
 /** Text of a literal, template or concatenation, with gaps; null when no part of it is written down. */
-export function literalText(node: Node | null | undefined, depth = 0): string | null {
-  if (!node || depth > 40) return null;
-  if (node.type === "Literal") return typeof node.value === "string" ? node.value : null;
-  if (node.type === "TemplateLiteral") return node.quasis.map((quasi) => quasi.value.cooked ?? quasi.value.raw).join(GAP);
-  if (node.type === "BinaryExpression" && node.operator === "+" && node.left.type !== "PrivateIdentifier") {
-    const left = literalText(node.left, depth + 1);
-    const right = literalText(node.right, depth + 1);
-    return left === null && right === null ? null : (left ?? GAP) + (right ?? GAP);
+export function literalText(node: Node | null | undefined): string | null {
+  if (!node) return null;
+  const parts: string[] = [];
+  let written = false;
+  // An explicit stack: a concatenation nests once per part, and none may be lost.
+  const pending: Node[] = [node];
+  while (pending.length > 0) {
+    const part = pending.pop() as Node;
+    if (part.type === "BinaryExpression" && part.operator === "+" && part.left.type !== "PrivateIdentifier") {
+      pending.push(part.right, part.left);
+      continue;
+    }
+    let text: string | null = null;
+    if (part.type === "Literal") text = typeof part.value === "string" ? part.value : null;
+    else if (part.type === "TemplateLiteral") text = part.quasis.map((quasi) => quasi.value.cooked ?? quasi.value.raw).join(GAP);
+    written ||= text !== null;
+    parts.push(text ?? GAP);
   }
-  return null;
+  return written ? parts.join("") : null;
 }
 
 export function keyName(property: Node): string | null {

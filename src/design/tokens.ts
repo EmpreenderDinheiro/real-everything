@@ -1,5 +1,5 @@
 import path from "node:path";
-import postcss, { type AtRule, type Declaration, type Rule } from "postcss";
+import postcss, { type AtRule, type Rule } from "postcss";
 import valueParser from "postcss-value-parser";
 import { z } from "zod";
 import { defineOperation } from "../core/operation.ts";
@@ -15,16 +15,18 @@ const REM_PX = 16;
 export type TokenKind = "color" | "length" | "duration" | "easing" | "shadow" | "font" | "number" | "other";
 
 interface Definition {
+  /** As reported: the theme, and the condition it sits under. */
   scope: string;
   name: string;
   raw: string;
+  context: Context;
   evidence: Evidence;
 }
 
 interface Use {
   property: string;
   value: string;
-  scope: string;
+  context: Context;
   evidence: Evidence;
 }
 
@@ -34,42 +36,135 @@ interface Sheet {
   rules: number;
   declarations: number;
   customProperties: number;
-  twInternals: number;
-  cssModuleClasses: number;
   status: "parsed" | "parse_error";
 }
 
 /* ---- where a declaration applies ---- */
 
-function themeOf(declaration: Declaration): string {
-  const parts: string[] = [];
-  let selector = "";
-  for (let node = declaration.parent as postcss.Container | postcss.Document | undefined; node && node.type !== "root"; node = node.parent) {
-    if (node.type === "atrule") {
-      const rule = node as AtRule;
-      const scheme = /prefers-color-scheme\s*:\s*(dark|light)/i.exec(rule.params)?.[1];
-      if (scheme) parts.push(`prefers-color-scheme: ${scheme.toLowerCase()}`);
-    } else if (node.type === "rule" && selector === "") selector = (node as Rule).selector;
+export interface Place {
+  /** Theme tables the rule's definitions belong to; empty for a component rule, whose definitions stay its own. */
+  themes: string[];
+  /** Theme its var() is looked up in. */
+  lookup: string;
+  /** Media and container queries it sits under, other than the colour scheme. */
+  condition: string;
+  scheme: string;
+}
+
+/** The names a rule's var() can see: its own, then those of its theme. */
+export interface Context {
+  key: string;
+  get(name: string): string | undefined;
+}
+
+/** `:not(.dark)` says where a rule does not apply, so it must not count as `.dark`. */
+function withoutNot(selector: string): string {
+  let result = "";
+  let depth = 0;
+  for (let index = 0; index < selector.length; index += 1) {
+    if (depth === 0 && selector[index] === ":" && selector.slice(index, index + 5).toLowerCase() === ":not(") {
+      depth = 1;
+      index += 4;
+    } else if (depth === 0) result += selector[index];
+    else if (selector[index] === "(") depth += 1;
+    else if (selector[index] === ")") depth -= 1;
   }
-  const theme = /\[data-(?:theme|mode|color-scheme)\s*[~|^$*]?=\s*["']?([\w-]{1,30})/.exec(selector)?.[1];
-  if (theme) parts.push(`[data-theme=${theme}]`);
-  else if (/\.dark(?![\w-])/.test(selector)) parts.push(".dark");
-  else if (/\.light(?![\w-])/.test(selector)) parts.push(".light");
-  else if (/(?:^|,)\s*(?::root|html|body|:host|\*)(?![\w-])/.test(selector) || selector === "") parts.push(":root");
-  else parts.push("component");
-  return parts.join(" ");
+  return result;
+}
+
+const THEME_ATTRIBUTE = /\[data-(?:theme|mode|color-scheme)\s*[~|^$*]?=\s*["']?([\w-]{1,30})/;
+/** A selector for the whole page in some theme, not for something inside it. */
+const THEME_ROOT = /^(?:\*|(?:html|body)?(?::root|:host|\.dark|\.light|\[data-(?:theme|mode|color-scheme)[^\]]{0,60}\])*)(?:::?(?:before|after|backdrop))?$/;
+
+/** `:where()` and `:is()` only change how much a selector weighs: their contents are read in their place. */
+function selectorParts(selector: string): string[] {
+  return postcss.list.comma(selector).flatMap((raw) => {
+    const part = withoutNot(raw).trim();
+    const whole = /^:(?:where|is)\(([^()]*)\)$/i.exec(part)?.[1];
+    const parts = whole === undefined ? [part.replace(/:(?:where|is)\(\s*([^(),\s]+)\s*\)/gi, "$1")] : postcss.list.comma(whole);
+    return parts.map((item) => item || ":root");
+  });
+}
+
+function themeName(part: string): string | null {
+  const theme = THEME_ATTRIBUTE.exec(part)?.[1];
+  if (theme) return theme === "default" ? ":root" : `[data-theme=${theme}]`;
+  if (/\.dark(?![\w-])/.test(part)) return ".dark";
+  return /\.light(?![\w-])/.test(part) ? ".light" : null;
+}
+
+interface SelectorThemes {
+  /** The theme every part of the list is under; null when some part has none. */
+  lookup: string | null;
+  /** Themes the list styles the whole page in. */
+  roots: string[];
+  /** The same for parts written as `&…`, null standing for the theme of the rule around. */
+  nested: (string | null)[];
+}
+
+/** A list of thousands of parts around many small rules is quadratic unless each rule is read once. */
+const selectorThemes = new WeakMap<Rule, SelectorThemes>();
+const MAX_THEMES = 32;
+
+function themesOf(rule: Rule): SelectorThemes {
+  let found = selectorThemes.get(rule);
+  if (found) return found;
+  const parts = selectorParts(rule.selector);
+  const names = parts.map(themeName);
+  const roots = new Set<string>();
+  const nested = new Set<string | null>();
+  parts.forEach((part, index) => {
+    const name = names[index] ?? null;
+    if (THEME_ROOT.test(part)) roots.add(name ?? ":root");
+    if (part.startsWith("&") && THEME_ROOT.test(part.slice(1))) nested.add(name);
+  });
+  found = { lookup: names.every((name) => name !== null) ? (names[0] ?? null) : null, roots: [...roots].slice(0, MAX_THEMES), nested: [...nested].slice(0, MAX_THEMES) };
+  selectorThemes.set(rule, found);
+  return found;
+}
+
+export function placeOf(rule: postcss.Container | postcss.Document | undefined): Place {
+  /** Nearest first: a nested rule takes its theme from the rules around it. */
+  const chain: SelectorThemes[] = [];
+  let scheme = "";
+  const conditions: string[] = [];
+  for (let node = rule; node && node.type !== "root"; node = node.parent) {
+    if (node.type === "atrule") {
+      const at = node as AtRule;
+      const found = /prefers-color-scheme\s*:\s*(dark|light)/i.exec(at.params)?.[1];
+      if (found) scheme = found.toLowerCase();
+      else if ((/^(?:media|container)$/i.test(at.name) && !/^\s*(?:screen|all)\s*$/i.test(at.params)) || (/^supports$/i.test(at.name) && /(?:^|[\s(])not[\s(]/i.test(at.params))) conditions.push(`@${at.name.toLowerCase()} ${at.params.slice(0, 200)}`);
+    } else if (node.type === "rule" && chain.length < 32) chain.push(themesOf(node as Rule));
+  }
+  // From the outermost rule in: a rule inside another is about part of the page, unless `&` keeps it on the root.
+  let themes = chain.at(-1)?.roots ?? [":root"];
+  for (let index = chain.length - 2; index >= 0 && themes.length > 0; index -= 1) {
+    const { nested } = chain[index] as SelectorThemes;
+    themes = [...new Set(themes.flatMap((outer) => nested.map((name) => name ?? outer)))].slice(0, MAX_THEMES);
+  }
+  const lookup = chain.find((level) => level.lookup !== null)?.lookup ?? ":root";
+  // A list such as `:root, [data-theme=ocean]` is the base theme as well.
+  return { themes, lookup: themes.includes(":root") ? ":root" : lookup, condition: conditions.reverse().join(" "), scheme };
+}
+
+const schemed = (scheme: string, theme: string): string => (scheme === "" ? theme : `prefers-color-scheme: ${scheme} ${theme}`);
+
+/** Where to look, nearest first: the colour scheme's own tables, then the theme's, then the root; conditional ones before plain. */
+function tablesFor(place: Place): string[] {
+  const names = [...new Set([...(place.scheme === "" ? [] : [schemed(place.scheme, place.lookup), schemed(place.scheme, ":root")]), place.lookup, ":root"])];
+  // A light theme under its own attribute stands in only for what :root does not say.
+  if (place.lookup === ":root") names.push("[data-theme=light]", ".light");
+  return place.condition === "" ? names : [...names.map((name) => `${place.condition}|${name}`), ...names];
 }
 
 /* ---- var() ---- */
 
 /** Follows var() chains. A visited set stops cycles and a step budget stops exponential expansion. */
-export function resolver(definitions: ReadonlyMap<string, ReadonlyMap<string, string>>): (value: string, scope: string) => string | null {
-  const memo = new Map<string, string | null>();
-  const lookup = (name: string, scope: string): string | undefined =>
-    definitions.get(scope)?.get(name) ?? definitions.get(":root")?.get(name) ?? definitions.get("component")?.get(name);
+export function resolver(): (value: string, context: Context) => string | null {
+  const memo = new Map<string, string>();
   /** Whole values, failures included, so a hopeless chain used by many rules is followed once. */
   const results = new Map<string, string | null>();
-  const resolve = (value: string, scope: string): string | null => {
+  const resolve = (value: string, context: Context): string | null => {
     let budget = 200;
     const visiting = new Set<string>();
     const expand = (text: string): string | null => {
@@ -82,10 +177,16 @@ export function resolver(definitions: ReadonlyMap<string, ReadonlyMap<string, st
         const name = node.nodes[0]?.value ?? "";
         const comma = node.nodes.findIndex((part) => part.type === "div" && part.value === ",");
         const fallback = comma < 0 ? null : valueParser.stringify(node.nodes.slice(comma + 1));
-        const next = lookup(name, scope);
         let result: string | null = null;
-        const key = `${scope}\n${name}`;
-        if (memo.has(key)) result = memo.get(key) as string | null;
+        const key = `${context.key}\n${name}`;
+        const known = memo.get(key);
+        const next = known === undefined ? context.get(name) : undefined;
+        // What the parent element has is not known here, so a fallback would be a guess.
+        if (next !== undefined && /^inherit(?:\s*!important)?$/i.test(next)) {
+          failed = true;
+          return false;
+        }
+        if (known !== undefined) result = known;
         else if (next !== undefined && !visiting.has(name) && visiting.size < 32) {
           visiting.add(name);
           result = expand(next);
@@ -107,11 +208,11 @@ export function resolver(definitions: ReadonlyMap<string, ReadonlyMap<string, st
     };
     return expand(value);
   };
-  return (value, scope) => {
+  return (value, context) => {
     if (!value.includes("var(")) return value.length > MAX_VALUE ? null : value;
-    const key = `${scope}\n${value}`;
+    const key = `${context.key}\n${value}`;
     let result = results.get(key);
-    if (result === undefined) results.set(key, (result = resolve(value, scope)));
+    if (result === undefined) results.set(key, (result = resolve(value, context)));
     return result;
   };
 }
@@ -124,6 +225,7 @@ const TIME = new RegExp(`^(${NUMBER})(ms|s)$`, "i");
 const LENGTH = new RegExp(`^${NUMBER}(?:e-?\\d+)?(px|rem|em|%|vh|vw|ch|ex|pt|dvh|dvw|svh|lvh|vmin|vmax|fr|cqw|cqh)$`, "i");
 const PLAIN = new RegExp(`^(${NUMBER}(?:e-?\\d+)?)(px|rem)?$`);
 const BARE_NUMBER = new RegExp(`^${NUMBER}$`);
+const PRODUCT = new RegExp(`^calc\\(\\s*(${NUMBER}(?:px|rem)?)\\s*\\*\\s*(${NUMBER}(?:px|rem)?)\\s*\\)$`);
 const EASING = /^(?:ease|ease-in|ease-out|ease-in-out|linear|step-start|step-end)$/i;
 
 /** px for px and rem, `0` as 0px, a simple calc() worked out; other units stay text. Null for keywords. */
@@ -137,7 +239,7 @@ export function measure(token: string): string | null {
   }
   if (LENGTH.test(text)) return Number.parseFloat(text) === 0 ? "0px" : text;
   if (!/^(?:calc|clamp|min|max)\(/.test(text)) return null;
-  const product = /^calc\(\s*(-?[\d.]+(?:px|rem)?)\s*\*\s*(-?[\d.]+)\s*\)$/.exec(text) ?? /^calc\(\s*(-?[\d.]+)\s*\*\s*(-?[\d.]+(?:px|rem))\s*\)$/.exec(text);
+  const product = PRODUCT.exec(text);
   if (product) {
     const [left, right] = [product[1] as string, product[2] as string];
     const [length, factor] = /px|rem/.test(left) ? [left, right] : [right, left];
@@ -164,7 +266,8 @@ function colorsIn(property: string, value: string): string[] {
   const named = COLOR_PROPERTY.test(property);
   valueParser(value).walk((node) => {
     if (node.type === "function") {
-      if (node.value.toLowerCase() === "url") return false;
+      // The operands of a mix are not colours the page shows.
+      if (/^(?:url|color-mix)$/i.test(node.value)) return false;
       if (!COLOR_FUNCTIONS.test(node.value)) return undefined;
       const color = colorFromFunction(node.value, valueParser.stringify(node.nodes));
       if (color) found.push(color);
@@ -310,6 +413,8 @@ function atRule(measures: Measures, rule: AtRule, evidence: Evidence): void {
     const found = [
       ...[...rule.params.matchAll(/(min|max)-(width|height)\s*:\s*([\d.]{1,12}(?:px|rem|em))/gi)].map((m) => [`${m[1]}-${m[2]}`, m[3] as string]),
       ...[...rule.params.matchAll(/\b(width|height)\s*([<>]=?)\s*([\d.]{1,12}(?:px|rem|em))/gi)].map((m) => [`${m[1]} ${m[2]}`, m[3] as string]),
+      // `400px <= width` reads the other way round: it is `width >= 400px`.
+      ...[...rule.params.matchAll(/(?<![\d.])([\d.]{1,12}(?:px|rem|em))\s*([<>])(=?)\s*(width|height)\b/gi)].map((m) => [`${m[4]} ${m[2] === "<" ? ">" : "<"}${m[3]}`, m[1] as string]),
     ];
     for (const [feature, size] of found as [string, string][]) {
       // em in a media query is relative to the initial font size, like rem.
@@ -320,8 +425,14 @@ function atRule(measures: Measures, rule: AtRule, evidence: Evidence): void {
   }
 }
 
-const CLASS = /\.([A-Za-z_][\w-]*)/g;
-const HASHED = /^(?:_[A-Za-z][\w-]*_[A-Za-z0-9-]{5,}(?:_\d+)?|[A-Za-z][\w-]*__[A-Za-z0-9-]{5,}|[A-Za-z][A-Za-z0-9-]*_[A-Za-z0-9-]+_(?=[A-Za-z0-9]*\d)[A-Za-z0-9]{5})$/;
+/** `unset` and `initial` leave a custom property without a value. */
+const UNSET = /^(?:initial|unset)$/i;
+/** Keywords that say where a value comes from, and are not one. */
+const KEYWORD = /^(?:initial|unset|inherit)$/i;
+/** At-rules whose declarations describe something else; nothing on the page is styled by them. */
+const DESCRIPTORS = /^(?:font-face|property|counter-style|font-feature-values|font-palette-values)$/i;
+/** Tailwind writes these beside the property they stand for, which is measured instead. */
+const TWINS = new Map([["--tw-duration", "transition-duration"], ["--tw-ease", "transition-timing-function"]]);
 
 /** Inline sheets of a page, each with the line it starts on. */
 export function styleBlocks(html: string): { css: string; line: number }[] {
@@ -341,23 +452,10 @@ export function styleBlocks(html: string): { css: string; line: number }[] {
   return result;
 }
 
-/** The most used values that together make 90 percent of the uses. */
-function most(rows: readonly { value: string; count: number }[]): { values: { value: string; count: number }[]; distinct: number; uses: number } {
-  const uses = rows.reduce((sum, row) => sum + row.count, 0);
-  const values: { value: string; count: number }[] = [];
-  let covered = 0;
-  for (const { value, count } of rows) {
-    if (covered >= uses * 0.9) break;
-    values.push({ value, count });
-    covered += count;
-  }
-  return { values, distinct: rows.length, uses };
-}
-
 export const designTokens = defineOperation({
   name: "design.tokens",
   title: "Measure the design tokens of an application",
-  description: "Measures the values an application's CSS actually uses: custom properties per theme, colours, typography, spacing, radii, shadows, z-index, motion, breakpoints and a summary of the scale. Returns values and counts, not stylesheet text.",
+  description: "Measures the values an application's CSS actually uses: custom properties per theme, colours, typography, spacing, radii, shadows, z-index, motion and breakpoints. Returns values and counts, not stylesheet text.",
   input: {
     target: z.string().min(1).describe("Path to an .asar archive, an installed Electron application or a directory with CSS or HTML files"),
     include_node_modules: z.boolean().default(false).describe("Also read stylesheets under node_modules"),
@@ -371,6 +469,9 @@ export const designTokens = defineOperation({
       const files: Sheet[] = [];
       const definitions: Definition[] = [];
       const uses: Use[] = [];
+      /** Theme name to the custom properties defined for it; complete only once every sheet is read. */
+      const table = new Map<string, Map<string, string>>();
+      let contexts = 0;
       const measures: Measures = {
         colors: new Map(),
         tallies: Object.fromEntries(CATEGORIES.map((category) => [category, new Tally()])) as Measures["tallies"],
@@ -396,10 +497,10 @@ export const designTokens = defineOperation({
         }
         const blocks = isPage ? styleBlocks(text) : [{ css: text, line: 1 }];
         if (blocks.length === 0) continue;
-        const sheet: Sheet = { path: entry.path, bytes: entry.size, rules: 0, declarations: 0, customProperties: 0, twInternals: 0, cssModuleClasses: 0, status: "parsed" };
+        const sheet: Sheet = { path: entry.path, bytes: entry.size, rules: 0, declarations: 0, customProperties: 0, status: "parsed" };
         files.push(sheet);
-        const moduleClasses = new Set<string>();
-        const themes = new WeakMap<object, string>();
+        const rules = new WeakMap<object, { place: Place; context: Context }>();
+        const owned = new WeakMap<object, Map<string, string>>();
         for (const block of blocks) {
           let root: postcss.Root;
           try {
@@ -414,25 +515,64 @@ export const designTokens = defineOperation({
           try {
             root.walk((node) => {
               const evidence: Evidence = { file: entry.path, line: (node.source?.start?.line ?? 1) + block.line - 1, column: node.source?.start?.column ?? 1 };
-              if (node.type === "rule") {
-                sheet.rules += 1;
-                for (const [, found] of node.selector.matchAll(CLASS)) if (found && found.length <= 120 && HASHED.test(found)) moduleClasses.add(found);
-              } else if (node.type === "atrule") atRule(measures, node, evidence);
+              if (node.type === "rule") sheet.rules += 1;
+              else if (node.type === "atrule") atRule(measures, node, evidence);
               else if (node.type === "decl") {
+                const parent = node.parent as postcss.Container;
+                if (parent.type === "atrule" && DESCRIPTORS.test((parent as AtRule).name)) return;
                 sheet.declarations += 1;
                 const custom = node.prop.startsWith("--");
                 const property = custom ? node.prop : node.prop.toLowerCase();
                 const value = node.value.trim();
                 // Once per rule: a long selector read for each of its declarations is quadratic.
-                let scope = themes.get(node.parent as object);
-                if (scope === undefined) themes.set(node.parent as object, (scope = themeOf(node)));
+                let rule = rules.get(parent);
+                if (!rule) {
+                  const place = placeOf(parent);
+                  // The names of this block and of those around it, nearest first; a nested rule sees them all.
+                  const own: ReadonlyMap<string, string>[] = [];
+                  for (let block = parent as postcss.Container | postcss.Document | undefined, depth = 0; block && block.type !== "root" && depth < 32; block = block.parent, depth += 1) {
+                    let names = owned.get(block);
+                    if (!names) {
+                      names = new Map();
+                      for (const child of block.nodes ?? []) if (child.type === "decl" && child.prop.startsWith("--")) names.set(child.prop, child.value.trim());
+                      owned.set(block, names);
+                    }
+                    if (names.size > 0) own.push(names);
+                  }
+                  const tables = tablesFor(place);
+                  const get = (name: string): string | undefined => {
+                    for (const names of own) {
+                      const near = names.get(name);
+                      // An unset name makes var() take its fallback rather than an outer value.
+                      if (near !== undefined) return UNSET.test(near) ? undefined : near;
+                    }
+                    for (const scope of tables) {
+                      const found = table.get(scope)?.get(name);
+                      if (found !== undefined) return found;
+                    }
+                    return undefined;
+                  };
+                  // Rules with no names of their own see the same thing and can share what was resolved.
+                  const key = own.length > 0 ? `rule ${(contexts += 1)}` : tables.join("\n");
+                  rules.set(parent, (rule = { place, context: { key, get } }));
+                }
+                const { place, context } = rule;
                 if (custom) {
-                  const internal = property.startsWith("--tw-");
-                  if (internal) sheet.twInternals += 1;
-                  else sheet.customProperties += 1;
-                  definitions.push({ scope, name: property, raw: value, evidence });
-                  if (internal) uses.push({ property, value, scope, evidence });
-                } else uses.push({ property, value, scope, evidence });
+                  if (!property.startsWith("--tw-")) sheet.customProperties += 1;
+                  // Unsetting a name gives it no value to report or to look up.
+                  if (UNSET.test(value)) return;
+                  const theme = schemed(place.scheme, place.themes[0] ?? (place.lookup === ":root" ? "component" : `${place.lookup} component`));
+                  const scopes = place.themes.length > 0 ? place.themes.map((name) => schemed(place.scheme, name)) : [theme];
+                  for (const scope of scopes) definitions.push({ scope: place.condition === "" ? scope : `${scope} ${place.condition}`, name: property, context, evidence, raw: value });
+                  for (const name of place.themes) {
+                    const key = place.condition === "" ? schemed(place.scheme, name) : `${place.condition}|${schemed(place.scheme, name)}`;
+                    let names = table.get(key);
+                    if (!names) table.set(key, (names = new Map()));
+                    names.set(property, value);
+                  }
+                  const twin = TWINS.get(property);
+                  if (property.startsWith("--tw-") && !(twin && parent.nodes?.some((child) => child.type === "decl" && child.prop === twin))) uses.push({ property, value, context, evidence });
+                } else uses.push({ property, value, context, evidence });
               }
             });
           } catch (error) {
@@ -440,43 +580,37 @@ export const designTokens = defineOperation({
             limitations.push(`Not fully analysed, ${entry.path} is nested too deeply: ${errorMessage(error).slice(0, 80)}`);
           }
         }
-        sheet.cssModuleClasses = moduleClasses.size;
       }
 
-      const table = new Map<string, Map<string, string>>();
-      for (const { scope, name, raw } of definitions) {
-        let names = table.get(scope);
-        if (!names) table.set(scope, (names = new Map()));
-        // Component scopes repeat names with different values; the first stands for them.
-        if (scope !== "component" || !names.has(name)) names.set(name, raw);
-      }
-      const resolve = resolver(table);
+      const resolve = resolver();
 
       const properties = new Map<string, { scope: string; name: string; value: string; kind: TokenKind; resolved: boolean; count: number; evidence: Evidence }>();
       for (const definition of definitions) {
         if (definition.name.startsWith("--tw-")) continue;
-        const full = resolve(definition.raw, definition.scope);
+        const full = resolve(definition.raw, definition.context);
         const value = shown(full ?? definition.raw);
         const name = printable(definition.name, 80);
-        if (value === null || name === null) continue;
-        const key = `${definition.scope}\n${name}\n${value}`;
+        if (value === null || name === null || (full !== null && KEYWORD.test(full))) continue;
+        const scope = printable(definition.scope, 120) ?? "component";
+        const key = `${scope}\n${name}\n${value}`;
         const row = properties.get(key);
         if (row) {
           row.count += 1;
           continue;
         }
-        properties.set(key, { scope: definition.scope, name, value, kind: kindOf(name, full ?? ""), resolved: full !== null, count: 1, evidence: definition.evidence });
+        properties.set(key, { scope, name, value, kind: kindOf(name, full ?? ""), resolved: full !== null, count: 1, evidence: definition.evidence });
         if (full !== null) for (const color of colorsIn(definition.name, full)) colorRow(measures, color, definition.name, definition.evidence, "definitions");
       }
 
       for (const use of uses) {
-        const value = resolve(use.value, use.scope);
+        const value = resolve(use.value, use.context);
         if (value === null) {
           // Unresolved Tailwind plumbing is expected and says nothing about the design.
           if (!use.value.includes("--tw-")) measures.unresolved += 1;
           continue;
         }
-        measureUse(measures, use, value.replace(/\s*!important$/i, ""));
+        const plain = value.replace(/\s*!important$/i, "");
+        if (!KEYWORD.test(plain)) measureUse(measures, use, plain);
       }
 
       const rows = Object.fromEntries(CATEGORIES.map((category) => [category, measures.tallies[category].list()])) as Record<Category, { value: string; count: number; evidence: Evidence[] }[]>;
@@ -492,12 +626,14 @@ export const designTokens = defineOperation({
 
       if (all.length > selected.length) limitations.push(`${all.length - selected.length} stylesheets or pages under node_modules were not read; set include_node_modules to read them.`);
       if (files.length === 0) limitations.push("No CSS files or style blocks in the target.");
-      if (measures.unresolved > 0) limitations.push(`${measures.unresolved} declarations use a var() with no value in the stylesheets, or in a cycle, and were not measured.`);
+      if (measures.unresolved > 0) limitations.push(`${measures.unresolved} declarations use a var() with no value in their rule, theme or :root, or in a cycle, and were not measured.`);
       if (measures.longCalc > 0) limitations.push(`${measures.longCalc} computed lengths are too long to report and were not measured.`);
       limitations.push(
+        "Only data-theme, data-mode and data-color-scheme are read as theme attributes: rules under an app's own, such as [data-x-theme=…], count as component rules.",
+        "color-mix() values are left out of the colours.",
         `rem is converted to px assuming a root font size of ${REM_PX}px.`,
         "Counts are declarations in the stylesheets, not elements on screen; unused rules count too. Styles set from JavaScript are not seen.",
-        "var() is resolved by theme scope, then :root, not by the cascade of a real page.",
+        "var() is resolved from the same rule, then its theme, then :root, not by the cascade of a real page; a name defined only in another component rule is left unresolved.",
       );
 
       return {
@@ -513,14 +649,6 @@ export const designTokens = defineOperation({
           motion: { durations: rows.durations, easings: rows.easings, keyframes: measures.keyframes.list() },
           breakpoints: measures.breakpoints.list(),
           containerQueries: measures.containers.list(),
-          scale: {
-            colors: most(colors.filter((row) => row.count > 0)),
-            fontSizes: most(rows.fontSizes),
-            fontWeights: most(rows.fontWeights),
-            spacing: most(rows.spacing),
-            radii: most(rows.radii),
-            durations: most(rows.durations),
-          },
         },
         limitations,
       };

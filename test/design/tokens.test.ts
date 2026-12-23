@@ -25,7 +25,7 @@ const CSS = `
 @container side (min-width: 20rem) { a { line-height: 20px } }
 `;
 
-test("measures themes, resolved properties and the scale", async (t) => {
+test("measures themes and resolved properties", async (t) => {
   const { data } = await tokens(t, { "app.css": CSS, "index.html": "<html>\n<style>\n:root{--page:#fff}\n</style></html>", "node_modules/x/x.css": "a{color:lime}" });
   const property = (scope: string, name: string) => data.customProperties.find((p: any) => p.scope === scope && p.name === name);
   assert.equal(property(":root", "--accent").value, "#3366FF");
@@ -51,9 +51,6 @@ test("measures themes, resolved properties and the scale", async (t) => {
   assert.deepEqual(data.motion.keyframes.map((k: any) => k.name), ["spin"]);
   assert.deepEqual(data.breakpoints.map((b: any) => b.px).sort(), [640, 900]);
   assert.equal(data.containerQueries.length, 1);
-  assert.equal(data.scale.radii.values[0].value, "8px");
-  const sheet = data.files.find((f: any) => f.path === "app.css");
-  assert.deepEqual([sheet.twInternals, sheet.cssModuleClasses], [1, 1]);
   assert.ok(!JSON.stringify(data).includes("secret sentence"));
 });
 
@@ -90,4 +87,109 @@ test("value readers", () => {
   assert.equal(colorFromWord("constructor", true), null);
   assert.equal(colorFromFunction("rgba", "255, 0, 0, 0.5"), "#ff000080");
   assert.deepEqual(styleBlocks("<p></p>\n<style media=x>a{}</style><style>b{}"), [{ css: "a{}", line: 2 }, { css: "b{}", line: 2 }]);
+});
+
+test("var() sees its own rule, then its theme, then :root, and guesses nothing else", async (t) => {
+  const { data, limitations } = await tokens(t, {
+    "a.css": `
+      .a { --s: 4px; padding: var(--s) } .b { --s: 8px; padding: var(--s) }
+      .c { --only: 3px } .d { margin: var(--only) }
+      :root, .light { --gap: 10px } :root, [data-theme=light] { --rad: 6px }
+      @media (prefers-reduced-motion: reduce) { :root { --gap: 1px } }
+      @media (max-width: 600px) { :root { --gap: 2px } .m { row-gap: var(--gap) } }
+      @media print { :root { --rad: 1px } }
+      html:not(.dark) { --z: 1 } .dark { --z: 2 }
+      .e { gap: var(--gap); border-radius: var(--rad); z-index: var(--z) }
+      @media (prefers-color-scheme: dark) { :root { --lh: 30px } .f { line-height: var(--lh) } }
+      :root { --lh: 20px }
+    `,
+  });
+  const uses = (rows: any[]) => Object.fromEntries(rows.map((row) => [row.value, row.count]));
+  assert.deepEqual(uses(data.spacing), { "4px": 1, "8px": 1, "2px": 1, "10px": 1 });
+  assert.deepEqual(uses(data.radii), { "6px": 1 });
+  assert.deepEqual(uses(data.zIndex), { "1": 1 });
+  assert.deepEqual(uses(data.typography.lineHeights), { "30px": 1 });
+  assert.ok(limitations.some((line) => line.startsWith("1 declarations use a var()")));
+  assert.ok(data.customProperties.some((p: any) => p.scope === ":root @media (max-width: 600px)" && p.value === "2px"));
+});
+
+test("only values the page uses are measured", async (t) => {
+  const { data } = await tokens(t, {
+    "a.css": `
+      .a { color: color-mix(in srgb, red 50%, blue); background: hsl(0.5turn 100% 50%) }
+      .b { width: 1px; margin: calc(1.2.3px * 2) }
+      @font-face { font-family: "Demo Face"; font-weight: 900; font-size: 99px }
+      @property --p { syntax: "<length>"; initial-value: 7px; inherits: false }
+      .c { --tw-duration: 300ms; transition-duration: 300ms } .d { --tw-duration: 70ms }
+      .e { --tw-shadow: 0 1px 2px #000; box-shadow: var(--tw-shadow) }
+      @media (400px <= width <= 900px) { a { z-index: 1 } }
+    `,
+  });
+  assert.deepEqual(data.colors.map((c: any) => c.value).sort(), ["#000000", "#00ffff"]);
+  assert.ok(!JSON.stringify(data).includes("NaN"));
+  assert.deepEqual(values(data.typography.families), []);
+  assert.deepEqual(values(data.typography.sizes), []);
+  assert.deepEqual(data.motion.durations.map((d: any) => [d.value, d.count]).sort(), [["300ms", 1], ["70ms", 1]]);
+  assert.deepEqual(data.shadows.map((r: any) => r.count), [1]);
+  assert.deepEqual(data.breakpoints.map((b: any) => [b.query, b.px]).sort(), [["width <= 900px", 900], ["width >= 400px", 400]]);
+});
+
+test("initial unsets a name, so the fallback is used", async (t) => {
+  const { data } = await tokens(t, {
+    "a.css": `
+      *, ::before { --tw-duration: initial; --tw-ease: initial; --track: initial }
+      :root { --gone: initial; --d: 9px }
+      .a { transition-duration: var(--tw-duration, 150ms); transition-timing-function: var(--tw-ease, linear); letter-spacing: var(--track, 2px) }
+      .b { --d: initial; margin: var(--d, 3px) }
+    `,
+  });
+  assert.deepEqual([values(data.motion.durations), values(data.motion.easings), values(data.typography.letterSpacing), values(data.spacing)], [["150ms"], ["linear"], ["2px"], ["3px"]]);
+  assert.ok(!data.customProperties.some((p: any) => p.value === "initial"));
+});
+
+test("a light theme attribute does not replace the base, only completes it", async (t) => {
+  const { data } = await tokens(t, { "a.css": ":root{--c:#000}[data-theme=light]{--c:#fff;--only:#f00}.a{color:var(--c)}.b{background:var(--only)}" });
+  assert.deepEqual(data.colors.filter((c: any) => c.count > 0).map((c: any) => c.value).sort(), ["#000000", "#ff0000"]);
+  assert.ok(data.customProperties.some((p: any) => p.scope === "[data-theme=light]" && p.value === "#fff"));
+});
+
+test("nested rules, negated supports and wrapped theme selectors", async (t) => {
+  const { data } = await tokens(t, {
+    "a.css": `
+      .dark { --c: #000; .card { color: var(--c) } }
+      .a { --s: 4px; @media (min-width: 10px) { padding: var(--s) } & .in { margin: var(--s) } }
+      :root { --g: 1px } @supports not (color: red) { :root { --g: 2px } } .g { gap: var(--g) }
+      :where(:root) { --w: #111 } .dark:root { --w: #222 } :where(.dark) { --x: #333 }
+    `,
+  });
+  assert.deepEqual(data.spacing.map((r: any) => [r.value, r.count]).sort(), [["1px", 1], ["4px", 2]]);
+  assert.equal(data.colors.find((c: any) => c.value === "#000000").count, 1);
+  const scope = (value: string) => data.customProperties.find((p: any) => p.value === value).scope;
+  assert.deepEqual([scope("#111"), scope("#222"), scope("#333")], [":root", ".dark", ".dark"]);
+});
+
+test("many small rules inside one long selector list are read once", async (t) => {
+  const list = Array.from({ length: 20_000 }, (_, index) => `.c${index}`).join(",");
+  const started = Date.now();
+  const { data } = await tokens(t, { "a.css": `${list}{${".x{--a:1px;padding:var(--a)}".repeat(1000)}}` });
+  assert.ok(Date.now() - started < 8000, `${Date.now() - started} ms`);
+  assert.equal(data.spacing[0].count, 1000);
+});
+
+test("mixed selector lists, & on the root, unset and inherit", async (t) => {
+  const { data } = await tokens(t, {
+    "a.css": `
+      :root { --c: #000; --u: 9px; --i: 9px; &.dark { --only: #222 } }
+      .dark { --c: #111 }
+      .card, .dark .card { color: var(--c) }
+      .dark .b { background: var(--only) }
+      .u { --u: unset; margin: var(--u, 3px) }
+      .i { --i: inherit; padding: var(--i, 5px); gap: inherit; font-weight: unset }
+    `,
+  });
+  assert.equal(data.colors.find((c: any) => c.value === "#000000").count, 1);
+  assert.equal(data.colors.find((c: any) => c.value === "#222222").count, 1);
+  assert.equal(data.customProperties.find((p: any) => p.name === "--only").scope, ".dark");
+  assert.deepEqual([values(data.spacing), values(data.typography.weights)], [["3px"], []]);
+  assert.ok(!data.customProperties.some((p: any) => /^(?:unset|inherit)$/.test(p.value)));
 });
