@@ -15,8 +15,8 @@ Windows application from its shipped files, and checking our own application aga
 
 Paths given for a project are paths in its repository at that commit.
 
-Our side: the code of this repository on 2026-12-23. The application snapshot and version diff (`src/app`) were still in
-their own pull request.
+Our side: the code of this repository on 2026-12-23. The application snapshot and version diff (`src/app`) were
+not merged yet.
 
 ### Method
 
@@ -57,9 +57,9 @@ their own pull request.
 | Design tokens from CSS | yes | not found | not found | not found |
 | SQLite | schema only | schema and rows | via rea | via rea |
 | Product feature ledger and parity | yes | partial | partial | partial |
-| Version diff of an app | partial | yes | native functions | not found |
+| Version diff of an app | partial | yes | native functions | via rea |
 | Native decompilation | external back end | yes, external engines | yes, external engines | via rea, IDA |
-| Dynamic analysis | no | yes | partial (imports traces) | yes |
+| Dynamic analysis | no | yes | via rea, imports traces | yes |
 | Mobile and firmware | no | yes | yes | via rea |
 | Agent isolation | partial | no | partial | yes (Docker) |
 | MCP server | yes | yes | yes | internal only |
@@ -140,8 +140,9 @@ than a CLI.
 
 **Ideas we adopt.** Keep what is verified visibly apart from what an agent concluded (our `confidence` field).
 
-**What we do differently.** We do not produce or export reconstructed source. The ledger check rejects prose that
-repeats eight or more consecutive words of the analysed files ([`src/ledger/check.ts`](../src/ledger/check.ts)).
+**What we do differently.** We do not produce or export reconstructed source. Given the application, the ledger check
+rejects prose that repeats eight or more consecutive words of its files, a number that can be changed
+([`src/ledger/check.ts`](../src/ledger/check.ts)).
 
 ### 3.3 harness-for-rea
 
@@ -208,13 +209,13 @@ question is about a binary, a runtime behaviour or a platform we do not read.
 | One definition serving CLI and MCP | rea (shared workflows) | done: [`src/registry.ts`](../src/registry.ts) |
 | Treat target text as data; never execute it | rea, decomp.anything | done: server instructions, [`src/mcp/server.ts`](../src/mcp/server.ts) |
 | Read and write roots for agents | own improvement | done: [`src/core/policy.ts`](../src/core/policy.ts) |
-| Secret redaction on all output | harness-for-rea redacts its event log | done: [`src/core/redact.ts`](../src/core/redact.ts) |
+| Secret redaction on results, errors and rendered ledgers, not on extracted files | harness-for-rea redacts its event log | done: [`src/core/redact.ts`](../src/core/redact.ts) |
 | Follow IPC wrappers across minified chunks, list one-ended channels | own improvement | done: [`src/electron/ipc.ts`](../src/electron/ipc.ts), `flow.ts` |
 | Global shortcuts, menus, tray, weakened preferences | own improvement | done: [`src/electron/surface.ts`](../src/electron/surface.ts) |
 | Design tokens measured from CSS | own improvement | done: [`src/design/tokens.ts`](../src/design/tokens.ts) |
 | Product feature ledger, copy check, parity, diff | own improvement | done: [`src/ledger`](../src/ledger) |
 | Open questions in the ledger | harness-for-rea | partial: [`src/ledger/schema.ts`](../src/ledger/schema.ts) lists them; nothing tracks who closed one |
-| Version diff of two applications | rea | in progress, in its own pull request |
+| Version diff of two applications | rea | in progress, not merged yet |
 | Native decompilation through external tools | rea, harness-for-rea | partial: [`src/native/backend.ts`](../src/native/backend.ts) |
 | Names and module paths from source maps | rea | planned. Names and structure only; no source is to be written out |
 | Trace one feature from a literal seed | rea, decomp.anything | planned |
@@ -239,10 +240,10 @@ more consecutive identical lines, blank lines aside, after normalizing whitespac
 
 - The nine Electron fuse names, in order, in `src/electron/fuses.ts` and in rea's
   `src/domain/electron/electronFuses.ts`. They are the public names and positions of the `@electron/fuses` v1 schema,
-  which our file cites as its source.
+  which our file cites as its source. Our test of that file holds the same names.
 - A run of `case` labels naming standard syntax-tree node types, in `src/js/inventory.ts` and in one of rea's scripts.
-- Four runs of closing brackets and everyday statements, such as closing a file in a `finally` block or declaring a
-  `--help` option.
+- About two dozen short runs, mostly closing brackets and everyday statements, such as closing a file in a `finally`
+  block or declaring a `--help` option.
 
 This check finds literal copies only. It cannot show that no code was paraphrased.
 
