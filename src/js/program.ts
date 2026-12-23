@@ -1,8 +1,8 @@
 import path from "node:path";
 import type { AppSource } from "../core/source.ts";
 import { errorMessage } from "../core/types.ts";
-import { type Node, type ParsedFile, parseFile } from "./parse.ts";
-import { type Binding, type Held, type FunctionNode, type Scope, type ScopeTree, buildScopes, isFunctionNode } from "./scope.ts";
+import { type Node, type ParsedFile, childrenOf, parseFile } from "./parse.ts";
+import { type Binding, type FunctionNode, type Held, type Scope, type ScopeTree, buildScopes, isFunctionNode, walk } from "./scope.ts";
 
 export interface Module extends ParsedFile {
   scopes: ScopeTree;
@@ -22,10 +22,27 @@ const MAX_HOPS = 24;
 const MAX_STEPS = 500;
 const MAX_TEXT = 8192;
 
+/** What a module of a bundle exports when it only hands something on: a package, or another module by its id. */
+interface External {
+  module: Module;
+  source?: string;
+  alias?: string;
+}
+
+/** A bundler's module tables: what their ids hand on, and the functions that are their modules. */
+interface ModuleTables {
+  /** Every id of each file's own table. */
+  own: Map<Module, Map<string, External | null>>;
+  /** Ids handed on by any file, null where files disagree. */
+  shared: Map<string, External | null>;
+  modules: Set<Node>;
+}
+
 /** Files parsed together, so a name imported from another chunk can be followed to its definition. */
 export class JsProgram {
   readonly modules: Map<string, Module>;
   readonly problems: string[];
+  private tables: ModuleTables | null = null;
 
   constructor(modules: Iterable<Module>, problems: string[] = []) {
     this.modules = new Map([...modules].map((module) => [module.file, module]));
@@ -132,6 +149,11 @@ export class JsProgram {
         return base && { source: base.source, path: [...base.path, ...binding.path].filter((part) => part !== "default") };
       }
       case "MemberExpression": {
+        // `n.n(x).a` in a webpack bundle is x.
+        if (node.object.type !== "Super" && propertyName(node) === "a") {
+          const got = this.defaultGetter(module, scope, node.object, hops);
+          if (got) return got;
+        }
         const base = node.object.type === "Super" ? null : this.packageMember(module, scope, node.object, hops + 1);
         const key = propertyName(node);
         if (!base || key === null) return null;
@@ -139,12 +161,15 @@ export class JsProgram {
         return key === "default" ? base : { source: base.source, path: [...base.path, key] };
       }
       case "CallExpression": {
+        if (node.arguments.length === 0 && node.callee.type !== "Super") return this.defaultGetter(module, scope, node.callee, hops);
         const [first] = node.arguments;
         if (!first || first.type === "SpreadElement") return null;
-        if (node.callee.type === "Identifier" && first.type === "Literal" && typeof first.value === "string") {
+        if (node.callee.type === "Identifier" && first.type === "Literal" && (typeof first.value === "string" || typeof first.value === "number")) {
           const callee = this.resolve(module, scope, node.callee.name);
           const isRequire = node.callee.name === "require" ? callee === null : callee?.binding.value !== null && callee !== null && isCreateRequire(callee.binding.value as Node);
-          return isRequire ? { source: first.value.replace(/^node:/, ""), path: [] } : null;
+          if (isRequire) return typeof first.value === "string" ? { source: first.value.replace(/^node:/, ""), path: [] } : null;
+          const external = this.bundledExternal(module, scope, node.callee, String(first.value));
+          return external === null ? null : { source: external, path: [] };
         }
         const passesThrough = node.callee.type === "Identifier" && first.type === "CallExpression" && this.isInterop(module, scope, node.callee);
         return passesThrough ? this.packageMember(module, scope, first, hops + 1) : null;
@@ -157,6 +182,49 @@ export class JsProgram {
       default:
         return null;
     }
+  }
+
+  /** `n(298)` in a webpack bundle, where entry 298 of a module table hands on `require("electron")`. */
+  private bundledExternal(module: Module, scope: Scope, callee: Node & { type: "Identifier" }, id: string): string | null {
+    const tables = (this.tables ??= moduleTables(this.modules.values()));
+    let from = module;
+    let wanted = id;
+    for (let hops = 0; hops < 8; hops += 1) {
+      const own = tables.own.get(from);
+      const entry = own?.has(wanted) ? own.get(wanted) : tables.shared.get(wanted);
+      if (!entry) return null;
+      if (entry.source !== undefined) return this.isTableRequire(module, scope, callee) ? entry.source : null;
+      from = entry.module;
+      wanted = entry.alias as string;
+    }
+    return null;
+  }
+
+  /** Module functions receive the require function third; the entry code calls it by name. */
+  private isTableRequire(module: Module, scope: Scope, callee: Node & { type: "Identifier" }): boolean {
+    const tables = (this.tables ??= moduleTables(this.modules.values()));
+    const parameter = scope.lookup(callee.name)?.parameter;
+    if (parameter) return parameter.index === 2 && tables.modules.has(parameter.function);
+    const helper = this.functionOf(module, scope, callee);
+    return helper !== null && loadsFromTable(helper.node);
+  }
+
+  /** The package behind `n.n(x)`, webpack's getter for a default export, also through the name it is kept in. */
+  private defaultGetter(module: Module, scope: Scope, node: Node, hops: number): { source: string; path: string[] } | null {
+    let call = node;
+    let within = { module, scope };
+    if (node.type === "Identifier") {
+      const resolved = this.resolve(module, scope, node.name);
+      const value = resolved?.binding.value;
+      if (!resolved || !value) return null;
+      call = value;
+      within = { module: resolved.module, scope: resolved.binding.valueScope };
+    }
+    if (call.type !== "CallExpression" || call.callee.type !== "MemberExpression" || propertyName(call.callee) !== "n") return null;
+    const { object } = call.callee;
+    const [first] = call.arguments;
+    if (object.type !== "Identifier" || !first || first.type === "SpreadElement" || !this.isTableRequire(within.module, within.scope, object)) return null;
+    return this.packageMember(within.module, within.scope, first, hops + 1);
   }
 
   /** __toESM(require("electron")) and its relatives return the module; any other function may not. */
@@ -235,6 +303,77 @@ export class JsProgram {
     const parts = this.text(module, scope, node);
     return parts?.length === 1 && parts[0] !== null && parts[0] !== undefined ? parts[0] : null;
   }
+}
+
+/** `e.exports = require("x")`, or `e.exports = n(298)`, as a statement of a module function. */
+function handedOn(node: FunctionNode): { source?: string; alias?: string } | null {
+  const [target, , load] = node.params;
+  if (target?.type !== "Identifier" || node.params.length > 3) return null;
+  const statements = node.body.type === "BlockStatement" ? node.body.body.map((statement) => (statement.type === "ExpressionStatement" ? statement.expression : null)) : [node.body];
+  for (const statement of statements.slice(0, 8)) {
+    for (const expression of statement?.type === "SequenceExpression" ? statement.expressions : [statement]) {
+      if (expression?.type !== "AssignmentExpression" || expression.left.type !== "MemberExpression") continue;
+      const { object } = expression.left;
+      const { right } = expression;
+      if (object.type !== "Identifier" || object.name !== target.name || propertyName(expression.left) !== "exports") continue;
+      if (right.type !== "CallExpression" || right.callee.type !== "Identifier") continue;
+      const [name] = right.arguments;
+      if (name?.type !== "Literal") continue;
+      if (right.callee.name === "require" && typeof name.value === "string") return { source: name.value.replace(/^node:/, "") };
+      if (load?.type === "Identifier" && right.callee.name === load.name) return { alias: String(name.value) };
+    }
+  }
+  return null;
+}
+
+function moduleTables(modules: Iterable<Module>): ModuleTables {
+  const tables: ModuleTables = { own: new Map(), shared: new Map(), modules: new Set() };
+  const add = (module: Module, id: string, value: Node | null): void => {
+    if (!value || !isFunctionNode(value)) return;
+    tables.modules.add(value);
+    const found = handedOn(value);
+    const entry = found && { module, ...found };
+    let own = tables.own.get(module);
+    if (!own) tables.own.set(module, (own = new Map()));
+    if (!own.has(id)) own.set(id, entry);
+    if (!entry) return;
+    // Two bundles that use one id for different things leave it undecided for a third.
+    const known = tables.shared.get(id);
+    const same = known === undefined || (known !== null && known.source === entry.source && known.alias === entry.alias);
+    tables.shared.set(id, same ? entry : null);
+  };
+  for (const module of modules) {
+    if (!module.code.includes("exports")) continue;
+    walk(module.ast, module.scopes, (node) => {
+      if (node.type === "ObjectExpression") {
+        for (const property of node.properties) {
+          if (property.type !== "Property" || property.computed) continue;
+          const key = property.key.type === "Literal" ? String(property.key.value) : property.key.type === "Identifier" ? property.key.name : null;
+          if (key !== null) add(module, key, property.value as Node);
+        }
+      } else if (node.type === "ArrayExpression") {
+        node.elements.forEach((element, index) => add(module, String(index), element as Node | null));
+      }
+    });
+  }
+  return tables;
+}
+
+/** A bundle's require function: it runs `table[id](…)` or `table[id].call(…)` for the id it is given. */
+function loadsFromTable(node: FunctionNode): boolean {
+  const [id] = node.params;
+  if (id?.type !== "Identifier") return false;
+  const entry = (callee: Node): boolean => callee.type === "MemberExpression" && callee.computed && callee.property.type === "Identifier" && callee.property.name === id.name;
+  const pending: Node[] = [node.body];
+  for (let seen = 0; pending.length > 0 && seen < 500; seen += 1) {
+    const current = pending.pop() as Node;
+    if (current.type === "CallExpression") {
+      const callee = current.callee as Node;
+      if (entry(callee) || (callee.type === "MemberExpression" && propertyName(callee) === "call" && entry(callee.object as Node))) return true;
+    }
+    pending.push(...childrenOf(current));
+  }
+  return false;
 }
 
 function joinText(parts: StaticText): StaticText {
