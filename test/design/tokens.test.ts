@@ -214,3 +214,32 @@ test("deeply nested conditions are cut and shared", async (t) => {
   const scope = nested.data.customProperties[0].scope;
   assert.ok(scope.includes("p7") && !scope.includes("p8") && scope.endsWith("…"), scope);
 });
+
+const themeList = Array.from({ length: 32 }, (_, index) => `[data-theme=t${index}]`).join(",");
+
+test("a list of themes does not copy long conditions into every declaration", async (t) => {
+  const open = `@media (min-width: ${"9".repeat(190)}px){`;
+  const css = `${open.repeat(8)}${themeList}{${"&{--a:1px}".repeat(8000)}}${"}".repeat(8)}`;
+  const started = Date.now();
+  const { data } = await tokens(t, { "a.css": css });
+  assert.ok(Date.now() - started < 8000, `${Date.now() - started} ms`);
+  assert.equal(data.customProperties.length, 32);
+  assert.equal(data.customProperties[0].count, 8000);
+});
+
+test("theme copies and custom property rows are limited, and say so", async (t) => {
+  const css = `${themeList}{${Array.from({ length: 20_000 }, (_, index) => `--n${index}:#000`).join(";")}}`;
+  const { data, limitations } = await tokens(t, { "a.css": css });
+  assert.equal(data.customProperties.length, 10_000);
+  assert.equal(data.colors[0].definitions, 10_000);
+  assert.ok(limitations.some((line) => line.includes("stops at 10000 rows")));
+  assert.ok(limitations.some((line) => line.includes("first theme only")));
+});
+
+test("long conditions that differ only at the end stay apart", async (t) => {
+  const open = `@media (min-width: ${"9".repeat(190)}px){`.repeat(2);
+  const block = (last: string, body: string) => `${open}@media ${last}{${body}}}}`;
+  const { data } = await tokens(t, { "a.css": `${block("p1", ":root{--c:#111}")}${block("p2", ":root{--c:#222}")}${block("p1", ".a{color:var(--c)}")}` });
+  assert.equal(data.colors.find((c: any) => c.value === "#111111").count, 1);
+  assert.equal(data.colors.find((c: any) => c.value === "#222222").count, 0);
+});
