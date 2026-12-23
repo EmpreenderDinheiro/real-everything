@@ -152,31 +152,52 @@ function apply(program: JsProgram, writes: Writes, reading: Reading, later: read
   }
 }
 
-/** The keys a spread value may set, "*" when that cannot be told. */
-function mayBeSet(scope: Scope, node: Node, depth: number): Set<string> | "*" {
+type Keys = ReadonlySet<string> | "*";
+/** No real options object has more; without a limit, spreads of large objects would multiply them. */
+const MAX_KEYS = 200;
+
+function union(parts: readonly Keys[]): Keys {
+  const all = new Set<string>();
+  for (const part of new Set(parts)) {
+    if (part === "*") return "*";
+    for (const key of part) all.add(key);
+    if (all.size > MAX_KEYS) return "*";
+  }
+  return all;
+}
+
+/** The keys a spread value may set, "*" when that cannot be told. `known` keeps the answer for each constant. */
+function mayBeSet(scope: Scope, node: Node, known: Map<Binding, Keys>, depth = 0): Keys {
   const written = unwrap(node);
   if (depth > MAX_DEPTH) return "*";
-  const union = (parts: (Set<string> | "*")[]): Set<string> | "*" => (parts.includes("*") ? "*" : new Set(parts.flatMap((part) => [...part])));
   if (written.type === "ObjectExpression") {
     return union(written.properties.map((item) => {
-      if (item.type === "SpreadElement") return mayBeSet(scope, item.argument, depth + 1);
+      if (item.type === "SpreadElement") return mayBeSet(scope, item.argument, known, depth + 1);
       const key = keyOf(item);
       return key === null ? "*" : new Set([key]);
     }));
   }
-  if (written.type === "ConditionalExpression") return union([mayBeSet(scope, written.consequent, depth + 1), mayBeSet(scope, written.alternate, depth + 1)]);
-  if (written.type === "LogicalExpression" && written.operator === "&&") return mayBeSet(scope, written.right, depth + 1);
+  if (written.type === "ConditionalExpression") return union([mayBeSet(scope, written.consequent, known, depth + 1), mayBeSet(scope, written.alternate, known, depth + 1)]);
+  if (written.type === "LogicalExpression" && written.operator === "&&") return mayBeSet(scope, written.right, known, depth + 1);
   if (written.type === "Literal" || (written.type === "Identifier" && written.name === "undefined")) return new Set();
   if (written.type === "Identifier") {
     const binding = scope.lookup(written.name);
-    if (binding?.kind === "const" && binding.value && binding.path.length === 0) return mayBeSet(binding.valueScope, binding.value, depth + 1);
+    if (binding?.kind === "const" && binding.value && binding.path.length === 0) {
+      let keys = known.get(binding);
+      if (keys === undefined) {
+        known.set(binding, "*");
+        known.set(binding, (keys = mayBeSet(binding.valueScope, binding.value, known, depth + 1)));
+      }
+      return keys;
+    }
   }
   return "*";
 }
 
 function keyOf(property: Node): string | null {
-  if (property.type !== "Property" || property.computed) return null;
-  return property.key.type === "Identifier" ? property.key.name : property.key.type === "Literal" ? String(property.key.value) : null;
+  if (property.type !== "Property") return null;
+  if (property.key.type === "Literal") return String(property.key.value);
+  return property.key.type === "Identifier" && !property.computed ? property.key.name : null;
 }
 
 /**
@@ -202,6 +223,7 @@ function writtenInPlace(program: JsProgram): Set<Node> {
     });
   }
   const found = new Set<Node>();
+  const known = new Map<Binding, Keys>();
   /** For each constant, the uses seen on the way to a window so far, and the keys replaced after any of them. */
   const reached = new Map<Binding, { from: Set<Node>; replaced: Set<string> }>();
   const mark = (scope: Scope, node: Node, replaced: ReadonlySet<string>, depth: number): void => {
@@ -215,12 +237,12 @@ function writtenInPlace(program: JsProgram): Set<Node> {
       for (const item of [...written.properties].reverse()) {
         if (item.type === "SpreadElement") {
           next(item.argument, later);
-          const set = mayBeSet(scope, item.argument, 0);
+          const set = mayBeSet(scope, item.argument, known);
           for (const key of set === "*" ? ["*"] : set) later.add(key);
         } else {
           const key = keyOf(item);
           if (!later.has("*") && !(key !== null && later.has(key))) next(item.value as Node, new Set());
-          if (key !== null) later.add(key);
+          later.add(key ?? "*");
         }
       }
     } else if (written.type === "ConditionalExpression") {
@@ -235,7 +257,7 @@ function writtenInPlace(program: JsProgram): Set<Node> {
       if (!seen) reached.set(binding, (seen = { from: new Set(), replaced: new Set() }));
       if (seen.from.has(written)) return;
       seen.from.add(written);
-      for (const key of replaced) seen.replaced.add(key);
+      for (const key of replaced.size > MAX_KEYS ? ["*"] : replaced) seen.replaced.add(key);
       if (seen.from.size === uses.get(binding)) mark(binding.valueScope, binding.value, seen.replaced, depth + 1);
     }
   };
