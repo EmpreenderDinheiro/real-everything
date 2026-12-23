@@ -26,12 +26,12 @@ const context = { policy: UNRESTRICTED };
 
 test("only content hashes are left out of names", () => {
   for (const [name, stable] of [
-    ["assets/index-CSiOhEvA.css", "assets/index.css"],
+    ["assets/index-XyZaBcDe.css", "assets/index.css"],
     ["assets/index-a1b2c3d4.js", "assets/index.js"],
     ["assets/index.0123456789abcdef0123.js", "assets/index.js"],
     ["assets/index-a1b2c3d4.js.map", "assets/index.js.map"],
   ]) assert.equal(stableName(name!), stable);
-  for (const name of ["assets/audio-recorder.js", "main/index.js", "fonts/Roboto-SemiBold.ttf", "migration-20240101.sql", "splash-1024x768.png", "a/x-CHANGELOG.md"]) assert.equal(stableName(name), name);
+  for (const name of ["assets/paper-lanterns.js", "main/index.js", "fonts/Roboto-SemiBold.ttf", "migration-20240101.sql", "splash-1024x768.png", "a/x-CHANGELOG.md"]) assert.equal(stableName(name), name);
 });
 
 const pack = (version: string, list: string[], extra: Record<string, string> = {}): Buffer => packAsar({ "package.json": JSON.stringify({ name: "demo", version }), "channels.json": JSON.stringify(list), ...extra });
