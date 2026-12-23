@@ -10,6 +10,8 @@ interface Rule {
   dlls?: RegExp;
   /** These function names count, from any DLL. */
   functions?: RegExp;
+  /** Names that count only when one of each is imported: either alone is ordinary. */
+  together?: readonly [RegExp, RegExp];
 }
 
 const RULES: readonly Rule[] = [
@@ -18,7 +20,8 @@ const RULES: readonly Rule[] = [
   { name: "keyboard and mouse monitoring", functions: /^(?:SetWindowsHookEx[AW]|RegisterRawInputDevices|GetRawInput(?:Data|Buffer)|RegisterHotKey|GetAsyncKeyState|GetKeyboardState)$/ },
   { name: "input injection", functions: /^(?:SendInput|keybd_event|mouse_event)$/ },
   { name: "clipboard", functions: /^(?:(?:Open|Get|Set|Empty)Clipboard(?:Data)?|AddClipboardFormatListener|SetClipboardViewer|Ole(?:Get|Set)Clipboard)$/ },
-  { name: "screen capture", functions: /^(?:BitBlt|PrintWindow|CreateDirect3D11DeviceFromDXGIDevice)$/ },
+  // Copying bitmaps is how any window is painted; it suggests capture only beside a handle to the screen or another window.
+  { name: "screen capture", functions: /^(?:PrintWindow|CreateDirect3D11DeviceFromDXGIDevice)$/, together: [/^(?:BitBlt|StretchBlt)$/, /^(?:GetDesktopWindow|GetWindowDC|CreateDC[AW])$/] },
   { name: "window inspection", functions: /^(?:EnumWindows|EnumChildWindows|GetForegroundWindow|GetWindowText(?:Length)?[AW]|SetWinEventHook)$/ },
   { name: "UI automation and accessibility", dlls: /^(?:uiautomationcore|oleacc)$/ },
   { name: "camera and media foundation", dlls: /^(?:mf|mfplat|mfreadwrite|mfcore|mfsensorgroup|avicap32)$/, functions: /^(?:MFEnumDeviceSources|MFCreateDeviceSource|capCreateCaptureWindow[AW])$/ },
@@ -45,12 +48,14 @@ export interface Capability {
 }
 
 export function capabilitiesOf(imports: readonly PeImport[]): Capability[] {
+  const names = imports.flatMap((row) => row.functions);
   return RULES.flatMap((rule) => {
+    const paired = rule.together?.every((pattern) => names.some((name) => pattern.test(name))) ?? false;
     const symbols = new Set<string>();
     for (const { dll, functions } of imports) {
       const wholeDll = rule.dlls?.test(dll.toLowerCase().replace(/\.dll$/, "")) ?? false;
       for (const name of functions) {
-        if (wholeDll || rule.functions?.test(name)) symbols.add(`${dll.toLowerCase()}!${name}`);
+        if (wholeDll || rule.functions?.test(name) || (paired && rule.together?.some((pattern) => pattern.test(name)))) symbols.add(`${dll.toLowerCase()}!${name}`);
       }
     }
     if (symbols.size === 0) return [];

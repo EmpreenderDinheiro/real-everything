@@ -9,10 +9,16 @@ export interface PeOptions {
   timestamp?: number;
   imports?: { dll: string; functions: (string | number)[] }[];
   delayImports?: { dll: string; functions: (string | number)[] }[];
+  /** Delay descriptors in the old form, holding virtual addresses. */
+  delayVirtualAddresses?: boolean;
+  /** Imports without a lookup table, only the address table. */
+  noLookupTable?: boolean;
   exports?: { dll: string; base?: number; entries: ({ name?: string; forwarder?: string } | null)[] };
   version?: { file: [number, number, number, number]; strings: Record<string, string> };
   manifest?: string;
   pdb?: string;
+  /** The older CodeView record. */
+  nb10?: boolean;
   reproducible?: boolean;
   cet?: boolean;
   certificate?: number;
@@ -106,10 +112,10 @@ export function buildPe(options: PeOptions = {}): BuiltPe {
     tables[index] = rva;
   };
 
-  const thunks = (functions: (string | number)[]): number => {
+  const thunks = (functions: (string | number)[], base = 0): number => {
     const values = functions.map((item) => {
       if (typeof item === "number") return (plus ? 1n << 63n : 1n << 31n) | BigInt(item);
-      return BigInt(add(Buffer.concat([u16s(0), ascii(item)])));
+      return BigInt(base + add(Buffer.concat([u16s(0), ascii(item)])));
     });
     const bytes = Buffer.alloc((values.length + 1) * (plus ? 8 : 4));
     values.forEach((value, index) => (plus ? bytes.writeBigUInt64LE(value, index * 8) : bytes.writeUInt32LE(Number(value), index * 4)));
@@ -117,12 +123,13 @@ export function buildPe(options: PeOptions = {}): BuiltPe {
   };
   if (options.imports) {
     const rows = options.imports.map(({ dll, functions }) => ({ name: add(ascii(dll)), lookup: thunks(functions) }));
-    const descriptors = Buffer.concat([...rows.map(({ name, lookup }) => u32s(lookup, 0, 0, name, lookup)), Buffer.alloc(20)]);
+    const descriptors = Buffer.concat([...rows.map(({ name, lookup }) => u32s(options.noLookupTable ? 0 : lookup, 0, 0, name, lookup)), Buffer.alloc(20)]);
     table(1, add(descriptors), descriptors.length);
   }
   if (options.delayImports) {
-    const rows = options.delayImports.map(({ dll, functions }) => ({ name: add(ascii(dll)), names: thunks(functions) }));
-    const descriptors = Buffer.concat([...rows.map(({ name, names }) => u32s(1, name, 0, names, names, 0, 0, 0)), Buffer.alloc(32)]);
+    const base = options.delayVirtualAddresses ? IMAGE_BASE : 0;
+    const rows = options.delayImports.map(({ dll, functions }) => ({ name: base + add(ascii(dll)), names: base + thunks(functions, base) }));
+    const descriptors = Buffer.concat([...rows.map(({ name, names }) => u32s(base ? 0 : 1, name, 0, names, names, 0, 0, 0)), Buffer.alloc(32)]);
     table(13, add(descriptors), descriptors.length);
   }
   if (options.exports) {
@@ -159,7 +166,10 @@ export function buildPe(options: PeOptions = {}): BuiltPe {
     table(2, add(section), section.length);
   }
   const debug: { type: number; data: Buffer }[] = [];
-  if (options.pdb !== undefined) debug.push({ type: 2, data: Buffer.concat([Buffer.from("RSDS"), Buffer.alloc(16), u32s(1), ascii(options.pdb)]) });
+  if (options.pdb !== undefined) {
+    const head = options.nb10 ? [Buffer.from("NB10"), u32s(0, 0, 1)] : [Buffer.from("RSDS"), Buffer.alloc(16), u32s(1)];
+    debug.push({ type: 2, data: Buffer.concat([...head, ascii(options.pdb)]) });
+  }
   if (options.reproducible) debug.push({ type: 16, data: Buffer.alloc(0) });
   if (options.cet) debug.push({ type: 20, data: u32s(1) });
   if (debug.length > 0) {

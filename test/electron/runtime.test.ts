@@ -113,6 +113,49 @@ test("a linked folder in a bundle does not escape the read roots", async (t) => 
   await assert.rejects(electronRuntime.run({ target: path.join(root, "in", "Demo.app") }, { policy }), { code: "outside_roots" });
 });
 
+test("names all nine fuses of the schema", () => {
+  assert.deepEqual(parseWire(wire("111111111"), 0, 0)?.fuses.map((fuse) => fuse.name), [
+    "RunAsNode",
+    "EnableCookieEncryption",
+    "EnableNodeOptionsEnvironmentVariable",
+    "EnableNodeCliInspectArguments",
+    "EnableEmbeddedAsarIntegrityValidation",
+    "OnlyLoadAppFromAsar",
+    "LoadBrowserProcessSpecificV8Snapshot",
+    "GrantFileProtocolExtraPrivileges",
+    "WasmTrapHandlers",
+  ]);
+});
+
+test("looks past a larger program that is not Electron", async (t) => {
+  const root = await writeTree(await tempDir(t), { "big-tool.exe": Buffer.alloc(executable.length * 2), "Demo Notes.exe": executable });
+  const { data, limitations } = await run(root);
+  assert.equal(data.executable, "Demo Notes.exe");
+  assert.deepEqual(data.otherExecutables, ["big-tool.exe"]);
+  assert.equal(data.fuseWires.length, 1);
+  assert.equal(data.versions.electron, "40.1.2");
+  assert.ok(limitations.some((text) => text.startsWith("big-tool.exe has no fuse wire")));
+});
+
+test("says when the framework lies outside the read roots", async (t) => {
+  const root = await writeTree(await tempDir(t), { "in/Demo.app/Contents/MacOS/Demo": "launcher", "in/Demo.app/Contents/Frameworks/keep": "", "out/Electron Framework": binary(wire("1")) });
+  await symlink(path.join(root, "out"), path.join(root, "in", "Demo.app", "Contents", "Frameworks", "Electron Framework.framework"), "junction");
+  const policy = { readRoots: [path.join(root, "in")], writeRoots: [] };
+  const { data, limitations } = await electronRuntime.run({ target: path.join(root, "in", "Demo.app") }, { policy });
+  assert.deepEqual((data as any).fuseWires, []);
+  assert.ok(limitations.some((text) => text.startsWith("The Electron framework was not read")));
+});
+
+test("reveals nothing through a resources folder that leads outside the roots", async (t) => {
+  const root = await writeTree(await tempDir(t), { "in/demo.exe": executable, "out/app.asar": packAsar({ "package.json": "{}" }) });
+  await symlink(path.join(root, "out"), path.join(root, "in", "resources"), "junction");
+  const policy = { readRoots: [path.join(root, "in")], writeRoots: [] };
+  const { data, limitations } = await electronRuntime.run({ target: path.join(root, "in") }, { policy });
+  assert.equal((data as any).asar, false);
+  assert.equal((data as any).app, null);
+  assert.ok(limitations.some((text) => text.startsWith("Resources not read")));
+});
+
 test("parses inherit and rejects malformed wires", () => {
   assert.equal(parseWire(wire([0x90]), 0, 0)?.fuses[0]?.state, "inherit");
   for (const bad of [Buffer.from(SENTINEL), wire(""), wire("1", 0), wire("2"), wire("11").subarray(0, -1)]) assert.equal(parseWire(bad, 0, 0), null);

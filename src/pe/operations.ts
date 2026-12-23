@@ -12,10 +12,11 @@ const MAX_PE_BYTES = 512 * 1024 * 1024;
 const MAX_FILES = 200_000;
 const MAX_ROWS = 5000;
 const MAX_NOTES = 100;
+const DEFAULT_SCAN_FILES = 20_000;
 
 const STATIC_LIMITS = [
   "Capabilities are inferred from the import tables: an import is not proof of use, and calls made through COM, GetProcAddress or a child process do not appear.",
-  "Only the presence of an Authenticode certificate table is reported; the signature is not validated.",
+  "Only the presence of an Authenticode certificate table is reported and no signature is validated: the table can hold anything, and a file signed through a Windows catalog has none.",
 ];
 
 type Kind = "exe" | "dll" | "node" | "driver";
@@ -79,7 +80,10 @@ export const peScan = defineOperation({
   title: "Scan a directory for Windows binaries",
   description:
     "Lists every PE file under a directory with machine, kind, product name, file version, whether it carries a certificate, import and export counts and inferred capabilities. Links are not followed; nothing is run.",
-  input: { target: z.string().min(1).describe("Directory to scan") },
+  input: {
+    target: z.string().min(1).describe("Directory to scan"),
+    max_files: z.number().int().min(1).max(MAX_FILES).default(DEFAULT_SCAN_FILES).describe("Stop after examining this many files"),
+  },
   positional: ["target"],
   run: async (input, { policy }) => {
     const root = await resolveReadable(policy, input.target);
@@ -90,7 +94,7 @@ export const peScan = defineOperation({
       kind: Kind;
       productName: string | null;
       fileVersion: string | null;
-      signed: boolean;
+      hasCertificateTable: boolean;
       importDlls: number;
       exports: number;
       capabilities: string[];
@@ -98,7 +102,8 @@ export const peScan = defineOperation({
     const pending = [""];
     let seen = 0;
     let found = 0;
-    while (pending.length > 0) {
+    let stopped = false;
+    walk: while (pending.length > 0) {
       const relative = pending.pop() as string;
       let entries;
       try {
@@ -115,8 +120,11 @@ export const peScan = defineOperation({
         if (entry.isSymbolicLink()) notes.push(`Link not followed: ${name}`);
         else if (entry.isDirectory()) pending.push(name);
         else if (entry.isFile()) {
+          if (seen >= input.max_files) {
+            stopped = true;
+            break walk;
+          }
           seen += 1;
-          if (seen > MAX_FILES) throw new RevError("too_large", `More than ${MAX_FILES} files under ${input.target}.`);
           try {
             const full = path.join(root, name);
             const { mz, size } = await startsWithMz(full);
@@ -135,7 +143,7 @@ export const peScan = defineOperation({
               kind: kindOf(name, image),
               productName: image.version?.strings.ProductName ?? null,
               fileVersion: image.version?.strings.FileVersion ?? image.version?.fileVersion ?? null,
-              signed: image.certificate.present,
+              hasCertificateTable: image.certificate.present,
               importDlls: new Set(image.imports.map((row) => row.dll.toLowerCase())).size,
               exports: image.exports.entries.length,
               capabilities: capabilitiesOf(image.imports).map((capability) => capability.name),
@@ -150,6 +158,7 @@ export const peScan = defineOperation({
     notes.sort();
     if (found > rows.length) notes.unshift(`${found} PE files found; only ${rows.length} are listed.`);
     if (notes.length > MAX_NOTES) notes.splice(MAX_NOTES, notes.length, `${notes.length - MAX_NOTES} further notes left out.`);
+    if (stopped) notes.unshift(`Stopped after ${seen} files (max_files); the rest of the directory was not examined.`);
     return { data: { root, filesSeen: seen, peFiles: found, files: rows }, limitations: [...STATIC_LIMITS, ...notes] };
   },
 });

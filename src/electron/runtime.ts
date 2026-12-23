@@ -85,6 +85,8 @@ export interface Installation {
   /** Binaries that may carry the fuse wire: the executable, and on macOS the framework. */
   binaries: string[];
   resources: string;
+  /** What could not be looked at while locating them. */
+  notes: string[];
 }
 
 const HELPERS = /^(?:unins|elevate|update\.exe|squirrel|notification_helper|chrome-sandbox)|crashpad/i;
@@ -119,14 +121,19 @@ async function describeBundle(policy: Policy, root: string, chosen: string | nul
   const executable = chosen ?? found[0];
   if (!executable) throw new RevError("not_found", "The application bundle has no executable.");
   const framework = path.join(root, "Contents", "Frameworks", "Electron Framework.framework", "Electron Framework");
+  const notes: string[] = [];
   // The framework path is a link; resolving it applies the read roots to wherever it leads.
-  const resolved = await resolveReadable(policy, framework).catch(() => null);
+  const resolved = await resolveReadable(policy, framework).catch((error: unknown) => {
+    if (!(error instanceof RevError && error.code === "not_found")) notes.push(`The Electron framework was not read: ${errorMessage(error)}`);
+    return null;
+  });
   return {
     root,
     executable,
     others: found.filter((file) => file !== executable),
     binaries: resolved ? [executable, resolved] : [executable],
     resources: path.join(root, "Contents", "Resources"),
+    notes,
   };
 }
 
@@ -140,7 +147,7 @@ export async function findInstallation(policy: Policy, target: string): Promise<
     if (path.basename(directory) === "MacOS" && path.basename(path.dirname(directory)) === "Contents") {
       return describeBundle(policy, path.dirname(path.dirname(directory)), real);
     }
-    return { root: directory, executable: real, others: [], binaries: [real], resources: path.join(directory, "resources") };
+    return { root: directory, executable: real, others: [], binaries: [real], resources: path.join(directory, "resources"), notes: [] };
   }
   if (await isDirectory(path.join(real, "Contents", "MacOS"))) return describeBundle(policy, real, null);
   let root = real;
@@ -154,7 +161,7 @@ export async function findInstallation(policy: Policy, target: string): Promise<
   if (found.length === 0) found = await programs(root, async (name, file) => !name.includes(".") && hasElfMagic(file));
   const [executable, ...others] = found;
   if (!executable) throw new RevError("not_found", `No executable found in ${target}.`);
-  return { root, executable, others, binaries: [executable], resources: path.join(root, "resources") };
+  return { root, executable, others, binaries: [executable], resources: path.join(root, "resources"), notes: [] };
 }
 
 export interface AppInfo {
@@ -219,7 +226,14 @@ export async function readResources(policy: Policy, directory: string, limitatio
       limitations.push(`${what} not read: ${errorMessage(error)}`);
     }
   };
-  const asar = path.join(directory, "app.asar");
+  // Resolved before anything is looked at, so a linked folder cannot reveal what lies outside the read roots.
+  const resolved = await resolveReadable(policy, directory).catch((error: unknown) => {
+    const missing = error instanceof RevError && error.code === "not_found";
+    limitations.push(missing ? "No resources folder was found, so the application's own name and version are unknown." : `Resources not read: ${errorMessage(error)}`);
+    return null;
+  });
+  if (resolved === null) return result;
+  const asar = path.join(resolved, "app.asar");
   result.asar = (await kindAt(asar)) === "file";
   await attempt("package.json", async () => {
     if (result.asar) {
@@ -228,16 +242,16 @@ export async function readResources(policy: Policy, directory: string, limitatio
         if (manifest && manifest.size > MAX_PACKAGE_BYTES) throw new RevError("too_large", "It is larger than any real package.json.");
         result.app = appInfo(await source.readText("package.json"));
       });
-    } else if ((await kindAt(path.join(directory, "app"))) === "directory") {
-      result.app = appInfo((await readTarget(policy, path.join(directory, "app", "package.json"), MAX_PACKAGE_BYTES)).bytes.toString("utf8"));
+    } else if ((await kindAt(path.join(resolved, "app"))) === "directory") {
+      result.app = appInfo((await readTarget(policy, path.join(resolved, "app", "package.json"), MAX_PACKAGE_BYTES)).bytes.toString("utf8"));
     } else limitations.push("No app.asar or app directory was found, so the application's own name and version are unknown.");
   });
   await attempt("app.asar.unpacked", async () => {
-    const unpacked = path.join(directory, "app.asar.unpacked");
+    const unpacked = path.join(resolved, "app.asar.unpacked");
     if ((await kindAt(unpacked)) === "directory") result.unpackedNativeModules = await nativeModules(await resolveReadable(policy, unpacked), limitations);
   });
   await attempt("app-update.yml", async () => {
-    const file = path.join(directory, "app-update.yml");
+    const file = path.join(resolved, "app-update.yml");
     if ((await kindAt(file)) !== "file") return;
     const text = (await readTarget(policy, file, 64 * 1024)).bytes.toString("utf8");
     const value = (key: string): string | null => new RegExp(`^${key}:[ \\t]{0,80}["']?([\\w.-]{1,40})["']?[ \\t\\r]{0,80}$`, "m").exec(text)?.[1] ?? null;

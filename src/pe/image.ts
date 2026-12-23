@@ -200,68 +200,103 @@ interface Layout {
   headerSize: number;
   plus: boolean;
   imageBase: bigint;
+  sectionAlignment: number;
 }
 
-/** File offset of an address as loaded. Only bytes that exist on disk can be reached. */
-function offsetOf({ sections, headerSize }: Layout, rva: number): number {
+const PAGE = 4096;
+const SECTOR = 512;
+
+/**
+ * Where an address falls once loaded, following the Windows loader: a section spans its virtual size rounded up to a
+ * page, only that much of its raw data is mapped, the raw offset is rounded down to a sector and the rest is zeros.
+ * Images aligned below a page are mapped as they are.
+ */
+function locate({ sections, headerSize, sectionAlignment }: Layout, rva: number): { offset: number; onDisk: number; mapped: number } | null {
+  const low = sectionAlignment > 0 && sectionAlignment < PAGE;
+  const unit = low ? sectionAlignment : PAGE;
   for (const section of sections) {
     const delta = rva - section.virtualAddress;
-    if (delta >= 0 && delta < section.rawSize) return section.rawOffset + delta;
+    const span = Math.ceil((section.virtualSize || section.rawSize) / unit) * unit;
+    if (delta < 0 || delta >= span) continue;
+    const start = low ? section.rawOffset : section.rawOffset - (section.rawOffset % SECTOR);
+    return { offset: start + delta, onDisk: Math.max(0, Math.min(section.rawSize, span) - delta), mapped: span - delta };
   }
-  if (rva >= 0 && rva < headerSize) return rva;
-  throw new RevError("bad_pe", `Address ${hex(rva)} is outside every section.`);
+  return rva >= 0 && rva < headerSize ? { offset: rva, onDisk: headerSize - rva, mapped: headerSize - rva } : null;
+}
+
+const outside = (rva: number): RevError => new RevError("bad_pe", `Address ${hex(rva)} is outside every section.`);
+
+/** File offset of an address. Only bytes that exist on disk can be reached. */
+function offsetOf(layout: Layout, rva: number): number {
+  const place = locate(layout, rva);
+  if (!place || place.onDisk === 0) throw outside(rva);
+  return place.offset;
+}
+
+/** A table entry as it looks in memory, where whatever the file does not supply is zero. */
+function loaded(layout: Layout, rva: number, length: number): Buffer {
+  const bytes = Buffer.alloc(length);
+  // An entry can run from one section into the next, as it would in memory.
+  for (let done = 0; done < length; ) {
+    const place = locate(layout, rva + done);
+    if (!place) {
+      if (done === 0) throw outside(rva);
+      break;
+    }
+    const present = Math.min(length - done, place.onDisk);
+    if (present > 0) layout.reader.slice(place.offset, present).copy(bytes, done);
+    done += place.mapped;
+  }
+  return bytes;
 }
 
 const textAt = (layout: Layout, rva: number): string => layout.reader.text(offsetOf(layout, rva));
 
-function readThunks(layout: Layout, tableRva: number, into: string[], budget: { left: number }): void {
-  const { reader, plus } = layout;
+function readThunks(layout: Layout, tableRva: number, toRva: (value: bigint) => number, into: string[], budget: { left: number }): void {
+  const { plus } = layout;
   const width = plus ? 8 : 4;
+  const ordinalFlag = plus ? 1n << 63n : 1n << 31n;
   for (let index = 0; ; index += 1) {
-    const offset = offsetOf(layout, tableRva + index * width);
-    const low = reader.u32(offset);
-    const high = plus ? reader.u32(offset + 4) : 0;
-    if (low === 0 && high === 0) return;
+    const entry = loaded(layout, tableRva + index * width, width);
+    const value = plus ? entry.readBigUInt64LE(0) : BigInt(entry.readUInt32LE(0));
+    if (value === 0n) return;
     if (budget.left <= 0) throw new RevError("too_large", `More than ${MAX_IMPORTS} imported functions.`);
     budget.left -= 1;
-    const byOrdinal = plus ? high >= 0x8000_0000 : low >= 0x8000_0000;
     // A hint word precedes the name.
-    into.push(byOrdinal ? `#${low & 0xffff}` : textAt(layout, (low & 0x7fff_ffff) + 2));
+    into.push(value >= ordinalFlag ? `#${value & 0xffffn}` : textAt(layout, toRva(value) + 2));
   }
 }
 
 function readImports(layout: Layout, directory: Directory, into: PeImport[], budget: { left: number }): void {
-  const { reader } = layout;
   for (let index = 0; ; index += 1) {
-    const offset = offsetOf(layout, directory.rva + index * 20);
-    reader.check(offset, 20);
-    const lookup = reader.u32(offset);
-    const name = reader.u32(offset + 12);
-    const address = reader.u32(offset + 16);
-    if (name === 0 && address === 0) return;
+    const descriptor = loaded(layout, directory.rva + index * 20, 20);
+    const lookup = descriptor.readUInt32LE(0);
+    const name = descriptor.readUInt32LE(12);
+    const address = descriptor.readUInt32LE(16);
+    // The loader stops at the first descriptor without a name, whatever else it holds.
+    if (name === 0) return;
     if (index >= MAX_IMPORT_DLLS) throw new RevError("too_large", `More than ${MAX_IMPORT_DLLS} imported DLLs.`);
     const row: PeImport = { dll: textAt(layout, name), delayed: false, functions: [] };
     into.push(row);
     // Old linkers leave the lookup table empty; the address table holds the same entries on disk.
-    readThunks(layout, lookup || address, row.functions, budget);
+    const table = lookup || address;
+    if (table !== 0) readThunks(layout, table, Number, row.functions, budget);
   }
 }
 
 function readDelayImports(layout: Layout, directory: Directory, into: PeImport[], budget: { left: number }): void {
-  const { reader } = layout;
   for (let index = 0; ; index += 1) {
-    const offset = offsetOf(layout, directory.rva + index * 32);
-    reader.check(offset, 32);
-    const attributes = reader.u32(offset);
-    const name = reader.u32(offset + 4);
-    const names = reader.u32(offset + 16);
+    const descriptor = loaded(layout, directory.rva + index * 32, 32);
+    const attributes = descriptor.readUInt32LE(0);
+    const name = descriptor.readUInt32LE(4);
+    const names = descriptor.readUInt32LE(16);
     if (name === 0) return;
     if (index >= MAX_IMPORT_DLLS) throw new RevError("too_large", `More than ${MAX_IMPORT_DLLS} delay-loaded DLLs.`);
-    // Descriptors without the RVA bit hold virtual addresses.
-    const toRva = (value: number): number => ((attributes & 1) === 1 ? value : Number(BigInt(value) - layout.imageBase));
-    const row: PeImport = { dll: textAt(layout, toRva(name)), delayed: true, functions: [] };
+    // Without the RVA bit, the descriptor and its name table hold virtual addresses.
+    const toRva = (value: bigint): number => Number((attributes & 1) === 1 ? value : value - layout.imageBase);
+    const row: PeImport = { dll: textAt(layout, toRva(BigInt(name))), delayed: true, functions: [] };
     into.push(row);
-    readThunks(layout, toRva(names), row.functions, budget);
+    if (names !== 0) readThunks(layout, toRva(BigInt(names)), toRva, row.functions, budget);
   }
 }
 
@@ -542,7 +577,7 @@ export function parsePe(bytes: Buffer, options: { entropy?: boolean } = {}): PeI
     });
   }
 
-  const layout: Layout = { reader, sections, headerSize: Math.min(headerSize, bytes.length), plus, imageBase };
+  const layout: Layout = { reader, sections, headerSize: Math.min(headerSize, bytes.length), plus, imageBase, sectionAlignment: reader.u32(optional + 32) };
   /** A damaged table costs that table, not the report. */
   const attempt = (what: string, index: number, read: (entry: Directory) => void): void => {
     const entry = directory(index);
@@ -589,6 +624,9 @@ export function parsePe(bytes: Buffer, options: { entropy?: boolean } = {}): PeI
     dotnet = { runtimeVersion: `${reader.u16(at + 4)}.${reader.u16(at + 6)}`, ilOnly: (reader.u32(at + 16) & 1) === 1 };
   });
 
+  // Without relocations the image cannot move, whatever the flag says.
+  const aslr = (dll & 0x40) !== 0 && (flags & 0x0001) === 0;
+
   return {
     format: plus ? "PE32+" : "PE32",
     machine: MACHINES[reader.u16(coff)] ?? hex(reader.u16(coff)),
@@ -601,9 +639,8 @@ export function parsePe(bytes: Buffer, options: { entropy?: boolean } = {}): PeI
     },
     subsystem: SUBSYSTEMS[subsystem] ?? `unknown (${subsystem})`,
     mitigations: {
-      // Without relocations the image cannot move, whatever the flag says.
-      aslr: (dll & 0x40) !== 0 && (flags & 0x0001) === 0,
-      highEntropyAslr: plus && (dll & 0x20) !== 0,
+      aslr,
+      highEntropyAslr: aslr && plus && (dll & 0x20) !== 0,
       dep: (dll & 0x100) !== 0,
       controlFlowGuard: (dll & 0x4000) !== 0,
       cetShadowStack: debug.cet,
