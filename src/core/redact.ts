@@ -35,10 +35,16 @@ function isPrefixedKey(text: string): boolean {
   return text.split(/[-_]/).some((part) => (part.length >= 5 && /[a-z]/.test(part) && /[A-Z]/.test(part)) || (part.length >= 12 && /\d/.test(part) && /[A-Za-z]/.test(part)));
 }
 
-/** `token:refresh-all` names something; a secret written that way has digits mixed into its letters. */
+/** `token:refresh-all` names something; a secret written that way mixes digits or cases into its letters. */
 function looksRandom(value: string): boolean {
-  if ((value.match(/\d/g)?.length ?? 0) >= 4 && /[A-Za-z]/.test(value)) return true;
-  return value.split(/[-_.:/]/).some((part) => part.length >= 8 && /[A-Za-z]/.test(part) && /\d\D*\d/.test(part));
+  const digits = value.match(/\d/g)?.length ?? 0;
+  if (digits >= (value.length >= 20 ? 2 : 4) && /[A-Za-z]/.test(value)) return true;
+  return value.split(/[-_.:/]/).some((part) => {
+    if (part.length < 8 || !/[A-Za-z]/.test(part)) return false;
+    if (part.length < 12) return /\d\D*\d/.test(part);
+    // Words joined in camel case change case about once in six or more letters.
+    return /\d/.test(part) || (part.match(/[a-z][A-Z]/g)?.length ?? 0) * 6 >= part.length;
+  });
 }
 
 function redactAssignment(match: string, name: string, quote: string, scheme: string, value: string): string {
