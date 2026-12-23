@@ -25,7 +25,8 @@ node dist/cli/main.js --help
 
 ## Commands
 
-A target is an `.asar` archive, an installed Electron application or a folder of extracted files.
+A target is an `.asar` archive, an installed Electron application or a folder of extracted files; for `pe inspect`,
+`sqlite schema` and `native query` it is a single file.
 
 | Command | Reports |
 | --- | --- |
@@ -35,19 +36,19 @@ A target is an `.asar` archive, an installed Electron application or a folder of
 | `rev electron ipc <target>` | IPC channels: who sends, who handles, what preload scripts expose |
 | `rev electron surface <target>` | Windows, shortcuts, protocols and menus |
 | `rev electron runtime <target>` | Electron version, fuses and native modules |
-| `rev pe inspect <file>` | Headers, imports, exports and version details of an `.exe`, `.dll` or `.node` |
-| `rev pe scan <directory>` | Every such file in a folder |
+| `rev pe inspect <target>` | Headers, imports, exports and version details of an `.exe`, `.dll` or `.node` |
+| `rev pe scan <target>` | Every such file in a folder |
 | `rev design tokens <target>` | Colours, sizes, fonts, shadows and timings measured in style sheets |
-| `rev sqlite schema <file>` | Tables, columns and indexes of a database; never its rows |
+| `rev sqlite schema <target>` | Tables, columns and indexes of a database; never its rows |
 | `rev sqlite sources <target>` | Tables that the application's code creates |
-| `rev app snapshot <target>` | All of the above for one version, to compare later |
+| `rev app snapshot <target>` | The JavaScript, Electron, design and database analyses of one version, with a hash of every file, to compare later. Takes a minute or two on a large application |
 | `rev app diff <before> <after>` | What changed between two versions |
 | `rev ledger validate <ledger>` | Checks a feature ledger, its evidence and that it copies no text |
 | `rev ledger render <ledger> <output>` | Writes a ledger as Markdown |
 | `rev ledger parity <reference> <target>` | What your application covers of the reference |
 | `rev ledger diff <before> <after>` | What changed between two ledgers |
 | `rev native backends` | [External decompilers](docs/BACKENDS.md) that are configured |
-| `rev native query <file> <capability>` | Asks one of them about a native binary |
+| `rev native query <target> <capability>` | Asks one of them about a native binary |
 
 Every command prints JSON with the result and its `limitations`: what the analysis could not see. Large results can be
 narrowed or saved:
