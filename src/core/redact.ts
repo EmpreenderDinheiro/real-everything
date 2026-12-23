@@ -23,13 +23,18 @@ export const REDACTED = "[redacted]";
 /** Tokens of two or three dotted parts. Found by hand, because a pattern for them backtracks over long runs. */
 function redactJwt(run: string): string {
   const parts = run.split(".");
-  for (let index = 0; index + 1 < parts.length; index += 1) {
+  const result: string[] = [];
+  for (let index = 0; index < parts.length; index += 1) {
     const part = parts[index] as string;
     const start = part.search(/(?<![A-Za-z0-9])eyJ/);
-    if (start < 0 || part.length - start < 11 || (parts[index + 1] as string).length < 8) continue;
-    parts.splice(index, 3, part.slice(0, start) + REDACTED);
+    if (start < 0 || part.length - start < 11 || (parts[index + 1]?.length ?? 0) < 8) {
+      result.push(part);
+      continue;
+    }
+    result.push(part.slice(0, start) + REDACTED);
+    index += 2;
   }
-  return parts.join(".");
+  return result.join(".");
 }
 
 export function redact(text: string): string {
