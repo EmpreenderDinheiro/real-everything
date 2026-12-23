@@ -20,9 +20,9 @@ async function setup(t: Parameters<typeof tempDir>[0]) {
         command: process.execPath,
         args: [main, "mcp", "--root", root],
         timeoutMs: 20_000,
-        capabilities: { functions: { tool: "asar_list", arguments: { target: "{file}", glob: "{name}" } }, strings: { tool: "missing_tool", arguments: {} } },
+        capabilities: { functions: { tool: "asar_list", arguments: { target: "{file}", glob: "{name}" } }, strings: { tool: "missing_tool", arguments: { target: "{file}" } } },
       },
-      { id: "broken", kind: "mcp-stdio", command: path.join(root, "no-such-program"), capabilities: { decompile: { tool: "x" } } },
+      { id: "broken", kind: "mcp-stdio", command: path.join(root, "no-such-program"), capabilities: { decompile: { tool: "x", arguments: { path: "{file}" } } } },
     ],
   };
   await writeTree(root, { "backends.json": JSON.stringify(config) });

@@ -3,7 +3,7 @@ import path from "node:path";
 import { z } from "zod";
 import type { Operation, OperationContext } from "./operation.ts";
 import { resolveWritable } from "./policy.ts";
-import { redactDeep } from "./redact.ts";
+import { redact, redactDeep } from "./redact.ts";
 import { type Page, type View, applyView, isEmptyView, outline } from "./view.ts";
 
 export interface Envelope extends Partial<Page> {
@@ -35,7 +35,8 @@ export async function runOperation(operation: Operation, input: unknown, context
 }
 
 export function describeError(error: unknown): { code: string; message: string } {
-  if (error instanceof z.ZodError) return { code: "invalid_input", message: z.prettifyError(error) };
+  if (error instanceof z.ZodError) return { code: "invalid_input", message: redact(z.prettifyError(error)) };
   const code = error instanceof Error && "code" in error && typeof error.code === "string" ? error.code : "failed";
-  return { code, message: error instanceof Error ? error.message : String(error) };
+  // Messages can quote what another program or an analysed file said.
+  return { code, message: redact(error instanceof Error ? error.message : String(error)) };
 }

@@ -19,6 +19,8 @@ export interface Operation {
   positional: readonly string[];
   /** True when the operation creates files. */
   writes: boolean;
+  /** True when it can start an external program. */
+  startsPrograms: boolean;
   run(input: unknown, context: OperationContext): Promise<OperationResult<unknown>>;
 }
 
@@ -29,6 +31,7 @@ export function defineOperation<Shape extends z.ZodRawShape, Output>(definition:
   input: Shape;
   positional?: readonly (keyof Shape & string)[];
   writes?: boolean;
+  startsPrograms?: boolean;
   run(input: z.output<z.ZodObject<Shape>>, context: OperationContext): Promise<OperationResult<Output>>;
 }): Operation {
   const schema = z.strictObject(definition.input);
@@ -39,6 +42,7 @@ export function defineOperation<Shape extends z.ZodRawShape, Output>(definition:
     input: schema as unknown as z.ZodObject,
     positional: definition.positional ?? [],
     writes: definition.writes ?? false,
+    startsPrograms: definition.startsPrograms ?? false,
     run: async (input, context) => definition.run(schema.parse(input) as z.output<z.ZodObject<Shape>>, context),
   };
 }
