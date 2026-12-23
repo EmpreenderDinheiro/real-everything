@@ -15,16 +15,8 @@ Windows application from its shipped files, and checking our own application aga
 
 Paths given for a project are paths in its repository at that commit.
 
-Our side, on 2026-12-23. The work is spread over branches that were not yet merged into `main`:
-
-| Part | Branch | State |
-| --- | --- | --- |
-| asar, JavaScript resolution, CLI, MCP | `core/foundation` | pull request open |
-| Feature ledger, native back ends | `feat/ledger`, `feat/native-backends` | pushed |
-| PE, fuses, runtime | `feat/native` | pull request open |
-| IPC map, desktop surface | `feat/electron-maps` | local, not pushed |
-| JavaScript inventory, design tokens, SQLite | `feat/inventories` | pull request open |
-| Application snapshot and version diff | `feat/snapshot` | pushed, unfinished (not registered as commands) |
+Our side: the code of this repository on 2026-12-23. The application snapshot and version diff (`src/app`) were still in
+their own pull request.
 
 ### Method
 
@@ -32,7 +24,7 @@ Our side, on 2026-12-23. The work is spread over branches that were not yet merg
 - A statement about a reference rests on its documentation or source. Documentation was taken at its word; the code
   behind it was mostly not audited, and no result was reproduced.
 - **not found** means not found in the parts read. It does not mean the project lacks it.
-- Ours was read from source on the branches above. The tables do not claim that our operations were tested on real
+- Ours was read from source. The tables do not claim that our operations were tested on real
   applications.
 
 ### What was not checked
@@ -49,31 +41,29 @@ Our side, on 2026-12-23. The work is spread over branches that were not yet merg
 ## 2. Capabilities
 
 **yes** covers the need, **partial** covers part of it, **via rea** means the project relies on rea for it.
-Letters after a cell of ours give the branch: (c) core, (l) ledger/back ends, (n) `feat/native`,
-(e) `feat/electron-maps`, (i) `feat/inventories`, (s) `feat/snapshot`.
 
 | Capability | Real-Everything | rea | decomp.anything | harness-for-rea |
 | --- | --- | --- | --- | --- |
-| asar | yes (c) | yes | via rea | via rea |
-| JS bundle analysis | yes (c, i) | yes | via rea | via rea |
+| asar | yes | yes | via rea | via rea |
+| JS bundle analysis | yes | yes | via rea | via rea |
 | Source-map recovery | no | yes | via rea | via rea |
-| Client routes | yes (i) | yes | via rea | via rea |
-| IPC and preload bridge | yes (e) | yes | via rea | via rea |
-| Windows and their options | yes (e) | yes | via rea | via rea |
-| Keyboard shortcuts, menus, tray | yes (e) | not found | not found | not found |
-| Custom protocols | yes (e) | yes | via rea | via rea |
-| Electron fuses | yes (n) | yes | via rea | via rea |
-| PE structure | yes (n) | yes | partial | via rea |
-| Design tokens from CSS | yes (i) | not found | not found | not found |
-| SQLite | schema only (i) | schema and rows | via rea | via rea |
-| Product feature ledger and parity | yes (l) | partial | partial | partial |
-| Version diff of an app | partial (s) | yes | native functions | not found |
-| Native decompilation | external back end (l) | yes, external engines | yes, external engines | via rea, IDA |
+| Client routes | yes | yes | via rea | via rea |
+| IPC and preload bridge | yes | yes | via rea | via rea |
+| Windows and their options | yes | yes | via rea | via rea |
+| Keyboard shortcuts, menus, tray | yes | not found | not found | not found |
+| Custom protocols | yes | yes | via rea | via rea |
+| Electron fuses | yes | yes | via rea | via rea |
+| PE structure | yes | yes | partial | via rea |
+| Design tokens from CSS | yes | not found | not found | not found |
+| SQLite | schema only | schema and rows | via rea | via rea |
+| Product feature ledger and parity | yes | partial | partial | partial |
+| Version diff of an app | partial | yes | native functions | not found |
+| Native decompilation | external back end | yes, external engines | yes, external engines | via rea, IDA |
 | Dynamic analysis | no | yes | partial (imports traces) | yes |
 | Mobile and firmware | no | yes | yes | via rea |
-| Agent isolation | partial (c) | no | partial | yes (Docker) |
-| MCP server | yes (c) | yes | yes | internal only |
-| CLI | yes (c) | yes | yes | terminal UI |
+| Agent isolation | partial | no | partial | yes (Docker) |
+| MCP server | yes | yes | yes | internal only |
+| CLI | yes | yes | yes | terminal UI |
 | Evidence model | yes | yes | byte match for code | report contract |
 | Licence | MIT | MIT | MIT | MIT |
 
@@ -196,11 +186,11 @@ This is the honest part: in most areas they, rea above all, offer more than we d
   harness-for-rea's replayed vectors. Our results say what the code contains, not what happens.
 - **Recovered names.** Without source maps we work from minified code even when an application ships a map.
 - **Comparisons.** rea compares graphs, functions, export shapes and captures; decomp.anything compares native
-  functions. Our application diff is not finished.
+  functions. Our application diff is not merged yet.
 - **Proof of a rebuild.** Our parity report counts what a ledger claims with an evidence pointer. It runs nothing
   ([`src/ledger/parity.ts`](../src/ledger/parity.ts)). rea's obligation ledgers and byte matching are far stronger.
-- **Maturity.** rea is at version 7, with releases, provider integrations and a large test tree. We are at 0.1.0 with
-  unmerged branches.
+- **Maturity.** rea is at version 7, with releases, provider integrations and a large test tree. We are at 0.1.0,
+  with no release.
 - **Isolation.** harness-for-rea contains an agent that does run things. We have nothing of that kind.
 
 None of this is out of reach for a user: the three projects are MIT and can be run beside ours. Choose rea when the
@@ -208,7 +198,7 @@ question is about a binary, a runtime behaviour or a platform we do not read.
 
 ## 5. What we adopt and what we improve
 
-"Done" means code exists on the named branch, not that it is merged.
+"Done" means that the code exists and has tests.
 
 | Idea or improvement | Seen in | Status in our code |
 | --- | --- | --- |
@@ -219,18 +209,18 @@ question is about a binary, a runtime behaviour or a platform we do not read.
 | Treat target text as data; never execute it | rea, decomp.anything | done: server instructions, [`src/mcp/server.ts`](../src/mcp/server.ts) |
 | Read and write roots for agents | own improvement | done: [`src/core/policy.ts`](../src/core/policy.ts) |
 | Secret redaction on all output | harness-for-rea redacts its event log | done: [`src/core/redact.ts`](../src/core/redact.ts) |
-| Follow IPC wrappers across minified chunks, list one-ended channels | own improvement | done (e): `src/electron/ipc.ts`, `flow.ts` |
-| Global shortcuts, menus, tray, weakened preferences | own improvement | done (e): `src/electron/surface.ts` |
-| Design tokens measured from CSS | own improvement | done (i): `src/design/tokens.ts` |
+| Follow IPC wrappers across minified chunks, list one-ended channels | own improvement | done: [`src/electron/ipc.ts`](../src/electron/ipc.ts), `flow.ts` |
+| Global shortcuts, menus, tray, weakened preferences | own improvement | done: [`src/electron/surface.ts`](../src/electron/surface.ts) |
+| Design tokens measured from CSS | own improvement | done: [`src/design/tokens.ts`](../src/design/tokens.ts) |
 | Product feature ledger, copy check, parity, diff | own improvement | done: [`src/ledger`](../src/ledger) |
 | Open questions in the ledger | harness-for-rea | partial: [`src/ledger/schema.ts`](../src/ledger/schema.ts) lists them; nothing tracks who closed one |
-| Version diff of two applications | rea | in progress (s): `src/app/snapshot.ts` |
+| Version diff of two applications | rea | in progress, in its own pull request |
 | Native decompilation through external tools | rea, harness-for-rea | partial: [`src/native/backend.ts`](../src/native/backend.ts) |
 | Names and module paths from source maps | rea | planned. Names and structure only; no source is to be written out |
 | Trace one feature from a literal seed | rea, decomp.anything | planned |
-| Check ledger evidence against artifact digests | rea | planned. The format has `subject.artifacts[].sha256`; the check does not compare it |
+| Check ledger evidence against artifact digests | rea | done: `ledger.validate` compares `subject.artifacts[].sha256` with the files, [`src/ledger/check.ts`](../src/ledger/check.ts) |
 | Parity that requires a passing test | rea, harness-for-rea | planned. The test would be run by the user's own tooling |
-| Authenticode signer details | rea | planned. Today only presence and size ([`src/pe`](https://github.com/EmpreenderDinheiro/real-everything/tree/feat/native/src/pe)) |
+| Authenticode signer details | rea | planned. Today only presence and size ([`src/pe`](../src/pe)) |
 | Own decompiler | | rejected: mature ones exist and can be called |
 | Matching decompilation, source reconstruction | decomp.anything | rejected: our output describes behaviour and does not reproduce code |
 | Dynamic analysis, instrumentation | rea, harness-for-rea | rejected for this scope: it runs the target and needs isolation we do not have |
@@ -243,14 +233,16 @@ question is about a binary, a runtime behaviour or a platform we do not read.
 
 No source file in this repository was found to be copied from the three projects, and none is known to be.
 
-The check: every `.ts` file under `src` and `test` on the branches of section 1 and `fix/redaction-precision`, as
-they stood on 2026-12-23, was compared with the TypeScript, JavaScript, Python and Java files of the three clones,
-looking for four or more consecutive identical lines after normalizing whitespace. It matched in two places:
+The check, repeated on 2026-12-23 after the review fixes: every `.ts` file under `src` and `test`, the unmerged ones
+included, was compared with the TypeScript, JavaScript, Python and Java files of the three clones, looking for four or
+more consecutive identical lines, blank lines aside, after normalizing whitespace. It matched in these places:
 
 - The nine Electron fuse names, in order, in `src/electron/fuses.ts` and in rea's
   `src/domain/electron/electronFuses.ts`. They are the public names and positions of the `@electron/fuses` v1 schema,
   which our file cites as its source.
 - A run of `case` labels naming standard syntax-tree node types, in `src/js/inventory.ts` and in one of rea's scripts.
+- Four runs of closing brackets and everyday statements, such as closing a file in a `finally` block or declaring a
+  `--help` option.
 
 This check finds literal copies only. It cannot show that no code was paraphrased.
 
