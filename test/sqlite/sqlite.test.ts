@@ -89,6 +89,9 @@ test("reads DDL tolerantly", () => {
   assert.deepEqual(readDdl("CREATE TABLE cache_\u0000 (x)"), []);
   for (const prose of ["Please create table users (required) first", "Create table users as needed", "Failed. Will drop table users"]) assert.deepEqual(readDdl(prose), [], prose);
   assert.equal(readDdl("CREATE TABLE t AS SELECT 1").length, 1);
+  assert.equal(readDdl("\u0000 CREATE TABLE a (id)").length, 1);
+  assert.equal(readDdl("SELECT 1; \u0000 CREATE TABLE a (id)").length, 1);
+  assert.deepEqual(readDdl("could not \u0000 create table users (retry)"), []);
   assert.deepEqual(readDdl(`CREATE TABLE q (a "varchar", b [int], c 'text')`)[0], { kind: "create-table", table: "q", columns: [{ name: "a", type: "varchar" }, { name: "b", type: "int" }, { name: "c", type: "text" }] });
   assert.deepEqual((readDdl("CREATE INDEX i ON t (a COLLATE nocase DESC, b+1, lower(c), (d), e || f)")[0] as any).columns, ["a", "(expression)", "(expression)", "(expression)", "(expression)"]);
   assert.deepEqual((readDdl("CREATE VIRTUAL TABLE r USING rtree(id, x0, x1, +label TEXT)")[0] as any).columns.map((c: any) => c.name), ["id", "x0", "x1", "label"]);
@@ -173,8 +176,10 @@ test("rebuilds, drops, repeats and migration branches", async (t) => {
   const { data } = (await sqliteSources.run({ target: root }, context)) as Result;
   const table = new Map<string, any>(data.tables.map((row: any) => [row.name, row]));
   assert.deepEqual([...table.keys()], ["fresh", "gone", "later", "m3", "m5", "m_else", "notes", "partial", "twice"]);
-  assert.deepEqual([table.get("notes").declarations, table.get("notes").rebuiltFrom, table.get("notes").dropped], [2, ["__new_notes"], undefined]);
-  assert.deepEqual([table.get("gone").dropped, table.get("fresh").dropped], [true, undefined]);
+  assert.deepEqual([table.get("notes").declarations, table.get("notes").rebuiltFrom], [2, ["__new_notes"]]);
+  // A drop is reported where it is written, never as the table being gone.
+  assert.deepEqual([table.get("gone").dropSeen.file, table.get("fresh").dropSeen.line, table.get("m3").dropSeen], ["db.js", 4, undefined]);
+  assert.ok(data.tables.every((row: any) => !("dropped" in row)));
   assert.equal(table.get("later").renamedFrom, "before");
   assert.equal(table.get("twice").declarations, 2);
   assert.equal(table.get("partial").incomplete, true);
@@ -187,4 +192,20 @@ test("a large migration object is read once", async (t) => {
   const started = Date.now();
   await sqliteSources.run({ target: root }, context);
   assert.ok(Date.now() - started < 10_000);
+});
+
+test("a virtual table is not connected, so its content view is not compiled", async (t) => {
+  const file = path.join(await tempDir(t), "fts.db");
+  const database = new DatabaseSync(file);
+  database.exec('CREATE TABLE t (a); CREATE VIEW deep AS SELECT a FROM t; CREATE VIRTUAL TABLE search USING fts4(content="deep", a)');
+  // The view is made expensive afterwards, so that only the operation could pay for it.
+  database.exec("DROP VIEW deep; CREATE VIEW v0 AS SELECT a FROM t");
+  for (let i = 0; i < 14; i += 1) database.exec(`CREATE VIEW v${i + 1} AS SELECT x.a a FROM v${i} x, v${i} y`);
+  database.exec("CREATE VIEW deep AS SELECT a FROM v14");
+  database.close();
+  const started = Date.now();
+  const { data } = (await sqliteSchema.run({ target: file }, context)) as Result;
+  assert.ok(Date.now() - started < 3000, `${Date.now() - started} ms`);
+  const table = data.tables.find((row: any) => row.name === "search");
+  assert.deepEqual([table.kind, table.module, table.columns, table.indexes], ["virtual", "fts4", [{ name: "a", type: "" }], []]);
 });

@@ -21,52 +21,46 @@ interface Table {
   /** How many places declare it; above one, the columns are their union. */
   declarations: number;
   incomplete: boolean;
-  /** Where the latest declaration is, to tell a drop that follows it from one that clears the way for it. */
-  last: Position;
   renamedFrom: string | null;
   rebuiltFrom: string[];
   migrations: number[];
   evidence: Evidence[];
 }
 
-/** File number, offset and statement number: the order in which the code is written. */
-type Position = readonly [number, number, number];
-const after = (a: Position, b: Position): boolean => (a[0] - b[0] || a[1] - b[1] || a[2] - b[2]) > 0;
-
 interface Facts {
   tables: Map<string, Table>;
   indexes: Tally<{ name: string; table: string; columns: string[]; unique: boolean }>;
   alterations: Tally<{ table: string; change: string; column: string | null; type: string | null; to: string | null; migration: number | null }>;
   userVersions: Tally<{ version: number }>;
-  drops: Map<string, Position>;
+  /** The first DROP TABLE seen for each name. */
+  drops: Map<string, Evidence>;
   renames: { from: string; to: string }[];
 }
 
 const name = (value: string): string => printable(value, 120) ?? "[redacted]";
 
-function declare(facts: Facts, table: string, by: string, columns: readonly Column[], evidence: Evidence, migration: number | null, position: Position, module: string | null = null, incomplete = false): void {
+function declare(facts: Facts, table: string, by: string, columns: readonly Column[], evidence: Evidence, migration: number | null, module: string | null = null, incomplete = false): void {
   const key = name(table);
   let row = facts.tables.get(key);
-  if (!row) facts.tables.set(key, (row = { name: key, kind: module === null ? "table" : "virtual", module, columns: new Map(), declaredBy: [], declarations: 0, incomplete: false, last: position, renamedFrom: null, rebuiltFrom: [], migrations: [], evidence: [] }));
+  if (!row) facts.tables.set(key, (row = { name: key, kind: module === null ? "table" : "virtual", module, columns: new Map(), declaredBy: [], declarations: 0, incomplete: false, renamedFrom: null, rebuiltFrom: [], migrations: [], evidence: [] }));
   for (const column of columns) {
     const columnName = name(column.name);
     if (!row.columns.get(columnName)) row.columns.set(columnName, column.type === "" ? "" : name(column.type));
   }
   row.declarations += 1;
   row.incomplete ||= incomplete;
-  if (after(position, row.last)) row.last = position;
   if (!row.declaredBy.includes(by)) row.declaredBy.push(by);
   if (migration !== null && !row.migrations.includes(migration)) row.migrations.push(migration);
   if (row.evidence.length < 5) row.evidence.push(evidence);
 }
 
-function add(facts: Facts, statement: Statement, evidence: Evidence, migration: number | null, position: Position): void {
+function add(facts: Facts, statement: Statement, evidence: Evidence, migration: number | null): void {
   switch (statement.kind) {
     case "create-table":
-      declare(facts, statement.table, "sql", statement.columns, evidence, migration, position, null, statement.incomplete);
+      declare(facts, statement.table, "sql", statement.columns, evidence, migration, null, statement.incomplete);
       break;
     case "virtual-table":
-      declare(facts, statement.table, "sql", statement.columns, evidence, migration, position, name(statement.module), statement.incomplete);
+      declare(facts, statement.table, "sql", statement.columns, evidence, migration, name(statement.module), statement.incomplete);
       break;
     case "create-index": {
       const row = { name: name(statement.index), table: name(statement.table), columns: statement.columns.map(name), unique: statement.unique };
@@ -74,7 +68,7 @@ function add(facts: Facts, statement: Statement, evidence: Evidence, migration: 
       break;
     }
     case "drop-table":
-      facts.drops.set(name(statement.table), position);
+      if (!facts.drops.has(name(statement.table))) facts.drops.set(name(statement.table), evidence);
       break;
     case "alter-table": {
       if (statement.change === "rename-table" && statement.to !== null) facts.renames.push({ from: name(statement.table), to: name(statement.to) });
@@ -149,7 +143,6 @@ function applyRenames(facts: Facts): void {
     for (const [column, type] of source.columns) if (!target.columns.get(column)) target.columns.set(column, type);
     target.declarations += source.declarations;
     target.incomplete ||= source.incomplete;
-    if (after(source.last, target.last)) target.last = source.last;
     (helper ? target.rebuiltFrom : (target.declaredBy)).push(helper ? from : "rename");
     for (const migration of source.migrations) if (!target.migrations.includes(migration)) target.migrations.push(migration);
     target.evidence = [...target.evidence, ...source.evidence].slice(0, 5);
@@ -179,7 +172,7 @@ function objectColumn(key: string, value: Node): Column {
 
 const KNEX_TYPES = /^(?:increments|bigIncrements|integer|bigInteger|tinyint|smallint|string|text|boolean|date|dateTime|datetime|time|timestamp|float|double|decimal|binary|json|jsonb|uuid|enum|enu|specificType)$/;
 
-function builders(facts: Facts, node: Node & { type: "CallExpression" }, evidence: Evidence, migration: () => number | null, position: Position): void {
+function builders(facts: Facts, node: Node & { type: "CallExpression" }, evidence: Evidence, migration: () => number | null): void {
   const callee = calleeName(node.callee);
   const [first, second] = node.arguments as Node[];
   if (callee === null || !first) return;
@@ -187,14 +180,14 @@ function builders(facts: Facts, node: Node & { type: "CallExpression" }, evidenc
     const table = literalText(first);
     if (table === null) return;
     const columns = [...properties(second)].map(([key, value]) => builderColumn(key, value) ?? { name: key, type: "" });
-    declare(facts, table, "drizzle-like builder", columns, evidence, migration(), position);
+    declare(facts, table, "drizzle-like builder", columns, evidence, migration());
   } else if ((callee === "createTable" || callee === "createTableIfNotExists" || callee === "define" || callee === "alterTable") && second) {
     const table = literalText(first);
     if (table === null || !/^[\w.-]{1,120}$/.test(table)) return;
     if (second.type === "ObjectExpression") {
       const columns = [...properties(second)].map(([key, value]) => objectColumn(key, value));
       // `define` is a common name; a model has columns that say their type.
-      if (columns.length > 0 && (callee !== "define" || columns.every((column) => column.type !== ""))) declare(facts, table, "object schema", columns, evidence, migration(), position);
+      if (columns.length > 0 && (callee !== "define" || columns.every((column) => column.type !== ""))) declare(facts, table, "object schema", columns, evidence, migration());
     } else if (callee !== "define" && (second.type === "FunctionExpression" || second.type === "ArrowFunctionExpression")) {
       const parameter = second.params[0];
       if (parameter?.type !== "Identifier") return;
@@ -205,27 +198,27 @@ function builders(facts: Facts, node: Node & { type: "CallExpression" }, evidenc
         const column = literalText(inner.arguments[0] as Node);
         if (object.type === "Identifier" && object.name === parameter.name && property.type === "Identifier" && KNEX_TYPES.test(property.name) && column !== null) columns.push({ name: column, type: property.name });
       });
-      if (columns.length > 0) declare(facts, table, "knex-like builder", columns, evidence, migration(), position);
+      if (columns.length > 0) declare(facts, table, "knex-like builder", columns, evidence, migration());
     }
   }
 }
 
-function entitySchema(facts: Facts, node: Node & { type: "NewExpression" }, evidence: Evidence, migration: () => number | null, position: Position): void {
+function entitySchema(facts: Facts, node: Node & { type: "NewExpression" }, evidence: Evidence, migration: () => number | null): void {
   const [first] = node.arguments as Node[];
   if (calleeName(node.callee) !== "EntitySchema" || first?.type !== "ObjectExpression") return;
   const values = properties(first);
   const table = literalText(values.get("tableName") ?? values.get("name"));
   const columns = values.get("columns");
-  if (table !== null && columns?.type === "ObjectExpression") declare(facts, table, "typeorm-like entity", [...properties(columns)].map(([key, value]) => objectColumn(key, value)), evidence, migration(), position);
+  if (table !== null && columns?.type === "ObjectExpression") declare(facts, table, "typeorm-like entity", [...properties(columns)].map(([key, value]) => objectColumn(key, value)), evidence, migration());
 }
 
-function analyse(facts: Facts, parsed: ParsedFile, file: number): void {
+function analyse(facts: Facts, parsed: ParsedFile): void {
   traverse(parsed.ast, (node, ancestors) => {
     const parent = ancestors.at(-1);
     // Looked up only once something matched.
     const migration = (): number | null => migrationOf(node, ancestors);
-    if (node.type === "CallExpression") builders(facts, node, parsed.at(node.start), migration, [file, node.start, 0]);
-    else if (node.type === "NewExpression") entitySchema(facts, node, parsed.at(node.start), migration, [file, node.start, 0]);
+    if (node.type === "CallExpression") builders(facts, node, parsed.at(node.start), migration);
+    else if (node.type === "NewExpression") entitySchema(facts, node, parsed.at(node.start), migration);
     if (node.type !== "Literal" && node.type !== "TemplateLiteral" && node.type !== "BinaryExpression") return;
     // A concatenation is read once, from its outermost node.
     if (parent?.type === "BinaryExpression" && parent.operator === "+") return;
@@ -234,7 +227,7 @@ function analyse(facts: Facts, parsed: ParsedFile, file: number): void {
     const statements = readDdl(text);
     if (statements.length === 0) return;
     const found = migration();
-    statements.forEach((statement, index) => add(facts, statement, parsed.at(node.start), found, [file, node.start, index]));
+    for (const statement of statements) add(facts, statement, parsed.at(node.start), found);
   });
 }
 
@@ -265,7 +258,7 @@ export const sqliteSources = defineOperation({
           const code = await source.readText(entry.path);
           if (!HINT.test(code)) continue;
           parsedFiles += 1;
-          analyse(facts, parseFile(entry.path, code), parsedFiles);
+          analyse(facts, parseFile(entry.path, code));
         } catch (error) {
           limitations.push(`Not analysed, could not read or parse ${entry.path}: ${errorMessage(error).slice(0, 120)}`);
         }
@@ -275,19 +268,20 @@ export const sqliteSources = defineOperation({
       limitations.push(
         "Only literal SQL and builder calls under their usual names are read; computed names, SQL assembled at run time, .sql files and builders renamed by minification are missed.",
         "This is what the code declares, which can differ from any database on disk.",
+        "dropSeen says where a DROP TABLE for the name is written. It does not mean the table is gone: down migrations, reset functions and rebuilds drop tables too.",
+        "The columns of a rebuilt or repeatedly declared table are the union of its declarations.",
       );
       return {
         data: {
           files: { searched: selected.length, parsed: parsedFiles },
           tables: [...facts.tables.values()]
             .sort((a, b) => (a.name < b.name ? -1 : 1))
-            .map(({ columns, migrations, module, incomplete, last, renamedFrom, rebuiltFrom, ...table }) => ({
+            .map(({ columns, migrations, module, incomplete, renamedFrom, rebuiltFrom, ...table }) => ({
               ...table,
               ...(incomplete ? { incomplete: true } : {}),
               ...(renamedFrom === null ? {} : { renamedFrom }),
               ...(rebuiltFrom.length > 0 ? { rebuiltFrom } : {}),
-              // Dropped when a DROP is written after the last declaration and no rebuild brings the name back.
-              ...(rebuiltFrom.length === 0 && facts.drops.has(table.name) && after(facts.drops.get(table.name) as Position, last) ? { dropped: true } : {}),
+              ...(facts.drops.has(table.name) ? { dropSeen: facts.drops.get(table.name) } : {}),
               ...(module === null ? {} : { module }),
               columns: [...columns].map(([column, type]) => ({ name: column, type })),
               migrations: migrations.sort((a, b) => a - b),

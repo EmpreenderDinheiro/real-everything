@@ -133,3 +133,37 @@ test("only values the page uses are measured", async (t) => {
   assert.deepEqual(data.shadows.map((r: any) => r.count), [1]);
   assert.deepEqual(data.breakpoints.map((b: any) => [b.query, b.px]).sort(), [["width <= 900px", 900], ["width >= 400px", 400]]);
 });
+
+test("initial unsets a name, so the fallback is used", async (t) => {
+  const { data } = await tokens(t, {
+    "a.css": `
+      *, ::before { --tw-duration: initial; --tw-ease: initial; --track: initial }
+      :root { --gone: initial; --d: 9px }
+      .a { transition-duration: var(--tw-duration, 150ms); transition-timing-function: var(--tw-ease, linear); letter-spacing: var(--track, 2px) }
+      .b { --d: initial; margin: var(--d, 3px) }
+    `,
+  });
+  assert.deepEqual([values(data.motion.durations), values(data.motion.easings), values(data.typography.letterSpacing), values(data.spacing)], [["150ms"], ["linear"], ["2px"], ["3px"]]);
+  assert.ok(!data.customProperties.some((p: any) => p.value === "initial"));
+});
+
+test("a light theme attribute does not replace the base, only completes it", async (t) => {
+  const { data } = await tokens(t, { "a.css": ":root{--c:#000}[data-theme=light]{--c:#fff;--only:#f00}.a{color:var(--c)}.b{background:var(--only)}" });
+  assert.deepEqual(data.colors.filter((c: any) => c.count > 0).map((c: any) => c.value).sort(), ["#000000", "#ff0000"]);
+  assert.ok(data.customProperties.some((p: any) => p.scope === "[data-theme=light]" && p.value === "#fff"));
+});
+
+test("nested rules, negated supports and wrapped theme selectors", async (t) => {
+  const { data } = await tokens(t, {
+    "a.css": `
+      .dark { --c: #000; .card { color: var(--c) } }
+      .a { --s: 4px; @media (min-width: 10px) { padding: var(--s) } & .in { margin: var(--s) } }
+      :root { --g: 1px } @supports not (color: red) { :root { --g: 2px } } .g { gap: var(--g) }
+      :where(:root) { --w: #111 } .dark:root { --w: #222 } :where(.dark) { --x: #333 }
+    `,
+  });
+  assert.deepEqual(data.spacing.map((r: any) => [r.value, r.count]).sort(), [["1px", 1], ["4px", 2]]);
+  assert.equal(data.colors.find((c: any) => c.value === "#000000").count, 1);
+  const scope = (value: string) => data.customProperties.find((p: any) => p.value === value).scope;
+  assert.deepEqual([scope("#111"), scope("#222"), scope("#333")], [":root", ".dark", ".dark"]);
+});

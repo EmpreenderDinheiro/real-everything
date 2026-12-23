@@ -176,7 +176,7 @@ function cleanPath(text: string): string {
       const mixed = plain.length >= 16 && /\d/.test(plain) && /[a-z]/.test(plain) && /[A-Z]/.test(plain);
       if (mixed || isSecret(plain)) return "{redacted}";
       // A long run of lower case and digits, or a very long one of letters alone, is a token rather than a word.
-      return (/^[a-z0-9]{16,}$/.test(plain) && /\d/.test(plain) && /[a-z]/.test(plain)) || /^[a-z0-9]{32,}$/.test(plain) ? "{…}" : plain;
+      return (/^[a-z0-9]{16,}$/.test(plain) && /\d/.test(plain) && /[a-z]/.test(plain)) || /^[a-z0-9]{32,}$/.test(plain) ? "{redacted}" : plain;
     })
     .join("/");
 }
@@ -186,7 +186,7 @@ function queryNames(query: string): string[] {
   return [...new Set(names.filter((name) => /^[\w.[\]-]{1,40}$/.test(name) && !looksLikeSecret(name)))].slice(0, 40);
 }
 
-function endpointOf(facts: Facts, text: string, kind: EndpointRow["kind"] | null, evidence: Evidence, method: string | null = null, seen: EndpointRow["seen"] = "literal"): void {
+function endpointOf(facts: Facts, text: string, kind: EndpointRow["kind"] | null, evidence: Evidence, method: string | null = null, seen: EndpointRow["seen"] = "literal", counted = false): void {
   if (text.length > 2000) return;
   let row: Omit<EndpointRow, "kind" | "methods" | "seen">;
   const url = URL_TEXT.exec(text);
@@ -194,8 +194,7 @@ function endpointOf(facts: Facts, text: string, kind: EndpointRow["kind"] | null
     const scheme = (url[1] as string).toLowerCase();
     const authority = url[2] as string;
     const at = authority.lastIndexOf("@");
-    // A literal holding them is already counted where literals are visited.
-    if (at >= 0 && !looksLikeSecret(text)) suppress(facts, { ...evidence, note: "credentials in a URL" });
+    if (at >= 0 && !counted) suppress(facts, { ...evidence, note: "credentials in a URL" });
     const host = authority.slice(at + 1).replaceAll(GAP, "{…}").toLowerCase();
     if (host === "" || !/^(?:[a-z0-9._-]|\{…\})+(?::(?:\d+|\{…\}))?$|^\[[0-9a-f:]+\](?::\d+)?$/.test(host) || NAMESPACE_HOSTS.has(host) || looksLikeSecret(host)) return;
     kind ??= scheme.startsWith("ws") ? "websocket" : "http";
@@ -279,7 +278,10 @@ function eitherModifier(node: Node): string[] | null {
   return found;
 }
 
-/** Modifiers required, or ruled out, by the operands joined to a key test with `&&`. An `||` above it ends the search. */
+/**
+ * Modifiers required, or ruled out, by the operands joined with `&&` to a key test or to a group around it. The other
+ * side of an `||` is another way in, so nothing is taken from it.
+ */
 function modifiersAround(ancestors: readonly Node[], test: Node): { modifiers: string[]; excluded: string[] } {
   const required = new Set<string>();
   const excluded = new Set<string>();
@@ -287,7 +289,11 @@ function modifiersAround(ancestors: readonly Node[], test: Node): { modifiers: s
   let budget = 200;
   for (let index = ancestors.length - 1; index >= 0; index -= 1) {
     const ancestor = ancestors[index] as Node;
-    if (ancestor.type !== "LogicalExpression" || ancestor.operator !== "&&") break;
+    if (ancestor.type !== "LogicalExpression") break;
+    if (ancestor.operator !== "&&") {
+      child = ancestor;
+      continue;
+    }
     const pending: Node[] = [ancestor.left === child ? ancestor.right : ancestor.left];
     while (pending.length > 0 && budget-- > 0) {
       const part = pending.pop() as Node;
@@ -397,7 +403,9 @@ function analyse(facts: Facts, parsed: ParsedFile, files: ReadonlySet<string>): 
     if (!urlNode || text === null) bump(facts.unresolved, "request URLs");
     else {
       consumed.add(urlNode);
-      endpointOf(facts, text, kind, at(urlNode), method, "call");
+      // A single literal that looks like a secret is also counted where literals are visited.
+      const counted = (urlNode.type === "Literal" || urlNode.type === "TemplateLiteral") && looksLikeSecret(text);
+      endpointOf(facts, text, kind, at(urlNode), method, "call", counted);
     }
   };
 
@@ -446,8 +454,10 @@ function analyse(facts: Facts, parsed: ParsedFile, files: ReadonlySet<string>): 
     const property = propertyName(side);
     const text = literalText(value);
     if ((property !== "key" && property !== "code") || text === null || !KEY_NAME.test(text)) return;
-    const { modifiers, excluded } = modifiersAround(ancestors, comparison);
-    addString(facts, "shortcuts", text === " " ? "Space" : text, { source: `event.${property}`, modifiers, ...(excluded.length > 0 ? { excluded } : {}) }, "key", at(value));
+    // Only an equality test says which modifiers go with the key; a `!==` guard or a switch case does not.
+    const known = comparison.type === "BinaryExpression" && comparison.operator.startsWith("=");
+    const { modifiers, excluded } = known ? modifiersAround(ancestors, comparison) : { modifiers: null, excluded: [] };
+    addString(facts, "shortcuts", text === " " ? "Space" : text, { source: `event.${property}`, ...(modifiers ? { modifiers } : {}), ...(excluded.length > 0 ? { excluded } : {}) }, "key", at(value));
   };
 
   traverse(ast, (node, ancestors) => {
@@ -667,6 +677,7 @@ export const jsInventory = defineOperation({
       if (facts.webpackNumericModules > 0) limitations.push(`${facts.webpackNumericModules} bundled functions are keyed by number only, so their module paths are unknown.`);
       limitations.push(
         "Static reading of literals only: values built at run time, loaded from a server, or held in variables are missed.",
+        "Shortcut modifiers are read from the && operands around a key test only; nested if, switch and early returns are not followed.",
         "Calls are recognised by name (track, fetch, jsx and the like); renamed helpers in minified code are missed, and unrelated functions with these names are included.",
       );
       const strings = Object.fromEntries(CATEGORIES.map((category) => [category, facts.strings[category].list(input.max_strings)])) as Record<Category, unknown[]>;

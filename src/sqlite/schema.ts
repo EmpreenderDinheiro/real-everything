@@ -57,16 +57,20 @@ function readSchema(database: DatabaseSync, limitations: string[]) {
   const pragma = (which: "user_version" | "application_id" | "page_size"): number => Number(all(`PRAGMA ${which}`)[0]?.[which] ?? 0);
   // Only these columns: the schema table also holds SQL text, which is read for virtual tables alone.
   const entries = all("SELECT type, name, tbl_name FROM sqlite_schema ORDER BY type, name");
-  // Not pragma_table_list: it compiles every view, and nested views take exponential time.
-  const modules = new Map<string, string | null>();
+  // Not pragma_table_list: it compiles every view, and nested views take exponential time. For the same reason no
+  // pragma is run on a virtual table: connecting it can compile the view it takes its content from.
+  const virtual = new Map<string, { module: string | null; columns: { name: string; type: string }[] }>();
   const shadows = new Set<string>();
-  for (const row of all("SELECT name, sql FROM sqlite_schema WHERE type = 'table' AND sql LIKE 'CREATE VIRTUAL TABLE%'")) {
+  for (const row of all("SELECT name, rootpage, sql FROM sqlite_schema WHERE type = 'table'")) {
     const table = String(row["name"]);
     const statement = readDdl(String(row["sql"]))[0];
+    // A virtual table has no pages of its own, whatever its SQL looks like.
+    if (statement?.kind !== "virtual-table" && Number(row["rootpage"]) !== 0) continue;
     const module = statement?.kind === "virtual-table" ? statement.module.toLowerCase() : null;
-    modules.set(table, module);
+    virtual.set(table, { module, columns: statement?.kind === "virtual-table" ? statement.columns : [] });
     for (const suffix of SHADOW_SUFFIXES.get(module ?? "") ?? []) shadows.add(`${table}_${suffix}`);
   }
+  if (virtual.size > 0) limitations.push("Virtual tables are not connected: their columns are those written in their declaration, and may be incomplete.");
 
   const rows = (table: string, what: string, sql: string): Record<string, unknown>[] => {
     try {
@@ -81,12 +85,14 @@ function readSchema(database: DatabaseSync, limitations: string[]) {
     .filter((entry) => entry["type"] === "table" && !String(entry["name"]).startsWith("sqlite_"))
     .map((entry) => {
       const table = String(entry["name"]);
-      const kind = modules.has(table) ? "virtual" : shadows.has(table) ? "shadow" : "table";
-      const module = modules.get(table) ?? null;
+      const declared = virtual.get(table);
+      if (declared) {
+        const { module, columns } = declared;
+        return { name: name(table), kind: "virtual", ...(module === null ? {} : { module: name(module) }), columns: columns.map((column) => ({ name: name(column.name), type: column.type })), indexes: [], foreignKeys: [] };
+      }
       return {
         name: name(table),
-        kind,
-        ...(module === null ? {} : { module: name(module) }),
+        kind: shadows.has(table) ? "shadow" : "table",
         columns: rows(table, "columns", "SELECT name, type, \"notnull\", pk, hidden, dflt_value IS NOT NULL AS has_default FROM pragma_table_xinfo(?)").map((column) => ({
           name: name(column["name"]),
           type: name(column["type"]),

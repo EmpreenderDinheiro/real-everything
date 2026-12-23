@@ -165,7 +165,7 @@ test("routes need something to show or a router around them", async (t) => {
   ]);
 });
 
-test("shortcut modifiers follow && and stop at ||", async (t) => {
+test("shortcut modifiers come from the && operands around the test", async (t) => {
   const { data } = await inventory(t, {
     "a.js": `
       if (e.key === "a" && !e.shiftKey) {}
@@ -181,7 +181,7 @@ test("shortcut modifiers follow && and stop at ||", async (t) => {
     b: [["ctrl", "meta"], ["alt"]],
     c: [[], []],
     d: [["alt"], []],
-    f: [[], []],
+    f: [["ctrl"], []],
   });
 });
 
@@ -200,7 +200,7 @@ test("endpoints say where they were seen; namespaces, standard storage calls and
   assert.equal(seen["api.demo.test/a"], "call");
   assert.equal(seen["docs.demo.test/b"], "literal");
   assert.ok(!Object.keys(seen).some((key) => key.startsWith("www.w3.org")));
-  assert.ok("api.demo.test/reset/{…}/x/{redacted}" in seen, Object.keys(seen).join(" "));
+  assert.ok("api.demo.test/reset/{redacted}/x/{redacted}" in seen, Object.keys(seen).join(" "));
   assert.equal(seen[`long.demo.test/${"s/".repeat(60)}`], "call");
   assert.deepEqual(values(data.strings.storageKeys, "key"), ["draftNote", "s3UploadCacheSettings"]);
   const out = JSON.stringify(data);
@@ -211,4 +211,29 @@ test("endpoints say where they were seen; namespaces, standard storage calls and
 
 test("words before a version number are not packages", () => {
   assert.deepEqual(licenseBanners("/*! Version 1.2.3 */ /*! Copyright 2.0.1 */ /*! build 1.0.0 */"), []);
+});
+
+test("an || skips only its own siblings, and guards give no modifiers", async (t) => {
+  const { data, limitations } = await inventory(t, {
+    "a.js": `
+      if (e.metaKey && (e.key === "k" || e.key === "K")) {}
+      if (e.key !== "q" || e.shiftKey) {}
+      switch (e.key) { case "j": break; }
+    `,
+  });
+  const found = Object.fromEntries(data.strings.shortcuts.map((r: any) => [r.key, r.modifiers ?? "absent"]));
+  assert.deepEqual(found, { k: ["meta"], K: ["meta"], q: "absent", j: "absent" });
+  assert.ok(limitations.some((line) => line.includes("early returns")));
+});
+
+test("credentials in a built URL are counted once, and a call outranks a mention", async (t) => {
+  const { data } = await inventory(t, {
+    "a.js": `
+      const built = "https://" + user + ":" + pass + "@built.demo.test/a";
+      const mention = "https://api.demo.test/z"; fetch("https://api.demo.test/z");
+    `,
+  });
+  assert.equal(data.suppressed.count, 1);
+  assert.equal(data.suppressed.evidence[0].note, "credentials in a URL");
+  assert.equal(data.endpoints.find((e: any) => e.host === "api.demo.test").seen, "call");
 });

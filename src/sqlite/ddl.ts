@@ -218,8 +218,9 @@ export function readDdl(sql: string): Statement[] {
   const result: Statement[] = [];
   for (let index = 0; index < tokens.length; index += 1) {
     const token = tokens[index] as Token;
-    // A statement starts the text or follows a semicolon; elsewhere these are words in a sentence.
-    if (token.type !== "word" || (index > 0 && tokens[index - 1]?.text !== ";")) continue;
+    // A statement starts the text or follows a semicolon, possibly after a computed prefix; elsewhere these are words in a sentence.
+    const before = tokens[index - 1]?.type === "gap" ? index - 2 : index - 1;
+    if (token.type !== "word" || (before >= 0 && tokens[before]?.text !== ";")) continue;
     const word = token.text.toLowerCase();
     const cursor = new Cursor(tokens, index + 1);
     let statement: Statement | null = null;
