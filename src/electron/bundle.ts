@@ -109,11 +109,56 @@ function entryPoints(program: JsProgram): Entries {
 /** Cheap text test before the cost of parsing: the file could reach electron's IPC or window APIs. */
 const MENTIONS = /\b(?:contextBridge|ipcRenderer|ipcMain|BrowserWindow|globalShortcut)\b/;
 const MENTIONS_MODULE = /["'`]electron(?:\/(?:main|renderer|common))?["'`]/;
+/** Properties that only electron is likely to have. */
+const USES = /\.\s{0,8}(?:ipcMain|ipcRenderer|BrowserWindow|contextBridge|globalShortcut)\b|\{[^{}]{0,200}\b(?:ipcMain|ipcRenderer|BrowserWindow|contextBridge|globalShortcut)\b/;
+const USE_NAME = /^(?:ipcMain|ipcRenderer|BrowserWindow|contextBridge|globalShortcut)$/;
+/**
+ * Files of a split bundle are loaded by the bundler's runtime, so no import names them. Node chunks set
+ * `exports.modules`; `webpackChunk` files are page code, read only when they use the names above.
+ */
+const NODE_CHUNK = /\bexports\.(?:modules|ids)\s{0,8}=/;
+const PAGE_CHUNK = /webpackChunk/;
 
-function usedRoots(program: JsProgram, module: Module): Set<string> {
+/** `n.d(t, { W: () => r.BrowserWindow })`: webpack handing a name to other modules, where it is not followed. */
+function isExportGetter(node: Node, ancestors: readonly Node[]): boolean {
+  const [call, object, property, getter] = ancestors.slice(-4);
+  return getter?.type === "ArrowFunctionExpression" && getter.body === node && property?.type === "Property" && object?.type === "ObjectExpression" && call?.type === "CallExpression" && call.callee.type === "MemberExpression" && propertyName(call.callee) === "d";
+}
+
+/** Uses of those names that lead to no package, or that are passed on where they are not followed. */
+function lostUses(program: JsProgram, module: Module): number {
+  let count = 0;
+  walk(module.ast, module.scopes, (node, scope, ancestors) => {
+    if (node.type === "MemberExpression") {
+      if (node.object.type === "Super" || !USE_NAME.test(propertyName(node) ?? "")) return;
+      if (isExportGetter(node, ancestors) || !program.packageMember(module, scope, node.object)) count += 1;
+    } else if (node.type === "ObjectPattern") {
+      const names = node.properties.filter((item) => item.type === "Property" && item.key.type === "Identifier" && USE_NAME.test(item.key.name)).length;
+      // A parameter, or anything but a declaration from something that leads to a package.
+      const parent = ancestors.at(-1);
+      if (names > 0 && !(parent?.type === "VariableDeclarator" && parent.init && program.packageMember(module, scope, parent.init))) count += names;
+    }
+  });
+  return count;
+}
+
+const unresolvedElectron = (file: string): string => `Electron APIs are mentioned in ${file} but none could be resolved, so what it does with them is missing.`;
+
+/** A script written into the page: a `<script>` without `src` that has something in it. */
+function hasInlineScript(html: string): boolean {
+  for (const tag of html.matchAll(/<script\b[^<>]{0,1000}>/gi)) {
+    if (/\ssrc\s*=/i.test(tag[0]) || /\btype\s*=\s*["']?(?:application\/(?:ld\+)?json|importmap)/i.test(tag[0])) continue;
+    const after = html.slice(tag.index + tag[0].length, tag.index + tag[0].length + 200).trimStart();
+    if (after !== "" && !after.startsWith("</")) return true;
+  }
+  return false;
+}
+
+/** The electron exports a file reaches; with `first`, stops looking after one. */
+function usedRoots(program: JsProgram, module: Module, first = false): Set<string> {
   const roots = new Set<string>();
   walk(module.ast, module.scopes, (node, scope) => {
-    if (node.type !== "MemberExpression" && node.type !== "Identifier") return;
+    if ((first && roots.size > 0) || (node.type !== "MemberExpression" && node.type !== "Identifier")) return;
     const [root] = program.electronMember(module, scope, node)?.split(".") ?? [];
     if (root) roots.add(root);
   });
@@ -147,6 +192,7 @@ export async function loadBundle(source: AppSource): Promise<Bundle> {
       const file = pending.pop() as string;
       if (kinds.has(file)) continue;
       kinds.set(file, kind);
+      if (kind === "renderer") renderer.push(file);
       const module = await parse(file);
       if (!module) continue;
       for (const specifier of references(module)) {
@@ -156,6 +202,7 @@ export async function loadBundle(source: AppSource): Promise<Bundle> {
     }
   };
 
+  const renderer: string[] = [];
   let entry: string | null = null;
   if (files.has("package.json")) {
     try {
@@ -167,6 +214,16 @@ export async function loadBundle(source: AppSource): Promise<Bundle> {
   }
   if (entry) await load(entry, "main");
   else limitations.push("No main process entry point was found through package.json; files are classified by what they use.");
+
+  // Read before entry points are looked for, since a chunk may name one.
+  const chunks: Module[] = [];
+  for (const { path: file } of source.files) {
+    if (!isJavaScript(file) || isPackaged(file) || kinds.has(file)) continue;
+    const text = await source.readText(file).catch(() => "");
+    if (!NODE_CHUNK.test(text) && !(PAGE_CHUNK.test(text) && USES.test(text))) continue;
+    const module = await parse(file);
+    if (module) chunks.push(module);
+  }
 
   // Preload scripts are claimed before utilities and both may name further entry points.
   const unresolved = new Set<string>();
@@ -185,9 +242,9 @@ export async function loadBundle(source: AppSource): Promise<Bundle> {
   }
 
   // Files nothing names, that still use electron directly.
-  const renderer: string[] = [];
+  const lost = new Map<string, number>();
   for (const { path: file } of source.files) {
-    if (!isJavaScript(file) || isPackaged(file) || kinds.has(file)) continue;
+    if (!isJavaScript(file) || isPackaged(file) || kinds.has(file) || chunks.some((chunk) => chunk.file === file)) continue;
     const text = await source.readText(file).catch((error: unknown) => {
       limitations.push(`Could not read ${file}: ${errorMessage(error)}`);
       return null;
@@ -198,17 +255,59 @@ export async function loadBundle(source: AppSource): Promise<Bundle> {
       const module = await parse(file);
       if (!module) continue;
       const roots = usedRoots(new JsProgram([module]), module);
-      if (roots.has("contextBridge") || roots.has("ipcRenderer")) kind = "preload";
+      if (roots.has("contextBridge")) kind = "preload";
+      // A page with node integration also uses ipcRenderer; only the name tells an unlisted preload apart.
+      else if (roots.has("ipcRenderer")) kind = /preload/i.test(file) ? "preload" : "renderer";
       else if (roots.has("ipcMain") || roots.has("BrowserWindow") || roots.has("globalShortcut")) kind = "main";
-      if (kind === "renderer") modules.delete(file);
+      if (roots.size === 0) {
+        limitations.push(unresolvedElectron(file));
+        modules.delete(file);
+      } else if (kind === "renderer" && !roots.has("ipcRenderer")) modules.delete(file);
     }
-    if (kind === "renderer") {
+    // A renderer file that reaches electron stays in the program, so its channels are mapped.
+    if (kind === "renderer" && !modules.has(file)) {
+      if (USES.test(text)) {
+        // Read on its own and dropped again; a file that does not parse is not worth keeping either.
+        const module = await parse(file);
+        const count = module ? lostUses(new JsProgram([module]), module) : 0;
+        if (count > 0) lost.set(file, count);
+        modules.delete(file);
+      }
       kinds.set(file, kind);
       renderer.push(file);
     } else await load(file, kind);
   }
 
+  const program = new JsProgram(modules.values());
+  for (const module of chunks) {
+    if (kinds.has(module.file)) continue;
+    const roots = usedRoots(program, module);
+    const page = !NODE_CHUNK.test(module.code) ? !roots.has("ipcMain") && !roots.has("BrowserWindow") && !roots.has("globalShortcut") : roots.has("ipcRenderer") && !roots.has("ipcMain");
+    const kind: ProcessKind = roots.has("contextBridge") ? "preload" : page ? "renderer" : "main";
+    kinds.set(module.file, kind);
+    if (kind === "renderer") renderer.push(module.file);
+  }
+  for (const module of program.modules.values()) {
+    const count = USES.test(module.code) ? lostUses(program, module) : 0;
+    if (count > 0) lost.set(module.file, count);
+  }
+  if (lost.size > 0) {
+    const total = [...lost.values()].reduce((sum, count) => sum + count, 0);
+    const files = [...lost.keys()].sort();
+    limitations.push(`${total} uses of names such as .ipcMain or .BrowserWindow could not be followed to a package or to where they are used, so they are not mapped (${files.slice(0, 5).join(", ")}${files.length > 5 ? " and other files" : ""}).`);
+  }
+  for (const module of program.modules.values()) {
+    if (kinds.get(module.file) !== "renderer" && MENTIONS.test(module.code) && MENTIONS_MODULE.test(module.code) && usedRoots(program, module, true).size === 0) limitations.push(unresolvedElectron(module.file));
+  }
+  for (const { path: file } of source.files) {
+    if (!/\.html?$/i.test(file) || isPackaged(file)) continue;
+    if (hasInlineScript(await source.readText(file).catch(() => ""))) {
+      limitations.push(`Scripts written inside HTML files, such as ${file}, are not analysed.`);
+      break;
+    }
+  }
+
   if ([...files].some((file) => file.endsWith(".jsc"))) limitations.push("Compiled V8 bytecode (.jsc) is present and was not analysed.");
   limitations.push(...unresolved);
-  return { program: new JsProgram(modules.values()), kinds, renderer, entry, limitations };
+  return { program, kinds, renderer, entry, limitations };
 }

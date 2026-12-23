@@ -6,9 +6,10 @@ import { type Evidence, errorMessage } from "../core/types.ts";
 import { type JsProgram, type Module, parseModule, propertyName } from "../js/program.ts";
 import { type Node, childrenOf } from "../js/parse.ts";
 import { type FunctionNode, type Scope, isFunctionNode, walk } from "../js/scope.ts";
+import { Output } from "./budget.ts";
 import { type Bundle, type ProcessKind, loadBundle } from "./bundle.ts";
 import { type Hit, type Index, type Sink, type Site, type Wrapper, indexProgram, trace } from "./flow.ts";
-import { type Located, follow, shown, textOf, unwrap } from "./values.ts";
+import { type Located, follow, marked, nameKey, shown, textOf, unwrap } from "./values.ts";
 
 type Direction = "renderer-to-main" | "main-to-renderer" | "renderer-to-host";
 type Role = "registration" | "use" | "removal";
@@ -149,13 +150,13 @@ interface Exposed {
   forwarders: Set<FunctionNode>;
 }
 
-const MAX_MEMBERS = 5000;
 const MAX_MEMBER_DEPTH = 6;
+const MAX_VIA = 20;
 /** Shared by all members: every one of them may call the same large helper. */
 const MAX_VISITS = 2_000_000;
 const MAX_VISITS_PER_MEMBER = 20_000;
 
-function exposures(index: Index, hits: readonly Hit[], wrappers: Map<FunctionNode, Wrapper[]>, limitations: Set<string>): Exposed {
+function exposures(index: Index, hits: readonly Hit[], wrappers: Map<FunctionNode, Wrapper[]>, output: Output, limitations: Set<string>): Exposed {
   const { program } = index;
   const bySite = new Map<Node, Hit[]>();
   for (const hit of hits) {
@@ -167,6 +168,8 @@ function exposures(index: Index, hits: readonly Hit[], wrappers: Map<FunctionNod
   const exposedAs = new Map<Hit, string>();
   const forwarders = new Set<FunctionNode>();
   const result: Exposure[] = [];
+  /** What each member reaches, applied at the end: a later property may remove the member. */
+  const reaches = new Map<Member, { hits: Hit[]; full: string; forwarders: FunctionNode[] }>();
 
   /** The IPC calls a member's code reaches, through local helper functions too. */
   const reached = (at: Located): Hit[] => {
@@ -222,11 +225,16 @@ function exposures(index: Index, hits: readonly Hit[], wrappers: Map<FunctionNod
     return inner && isFunctionNode(inner) ? inner.params.length : null;
   };
 
+  /** Every path under which something is listed, so a later property can replace it. */
+  const listed = new Map<Exposure, Set<string>>();
+  const replace = (exposure: Exposure, path: string): void => {
+    if (!listed.get(exposure)?.has(path)) return;
+    const under = (other: string): boolean => other === path || other.startsWith(`${path}.`);
+    exposure.members = exposure.members.filter((member) => !under(member.path));
+    for (const key of exposure.passthrough.keys()) if (under(key)) exposure.passthrough.delete(key);
+  };
+
   const describe = (exposure: Exposure, at: Located, path: string[], depth: number): void => {
-    if (exposure.members.length >= MAX_MEMBERS) {
-      limitations.add(`Only the first ${MAX_MEMBERS} members of the exposed global ${exposure.global} are listed.`);
-      return;
-    }
     const isName = at.node.type === "Identifier" || at.node.type === "MemberExpression";
     const followed = isName ? follow(program, at) : at;
     const dotted = path.join(".");
@@ -239,28 +247,39 @@ function exposures(index: Index, hits: readonly Hit[], wrappers: Map<FunctionNod
           continue;
         }
         const key = !property.computed && property.key.type === "Identifier" ? property.key.name : textOf(program, { ...followed, node: property.key as Node }).join("");
-        describe(exposure, { ...followed, node: property.value as Node }, [...path, excerpt(key || "(computed)")], depth + 1);
+        const child = [...path, excerpt(key || "(computed)")];
+        replace(exposure, child.join("."));
+        describe(exposure, { ...followed, node: property.value as Node }, child, depth + 1);
       }
       return;
     }
+    if (!output.take("members")) return;
+    let paths = listed.get(exposure);
+    if (!paths) listed.set(exposure, (paths = new Set()));
+    for (let length = 1; length <= path.length; length += 1) paths.add(path.slice(0, length).join("."));
     const full = dotted ? `${exposure.global}.${dotted}` : exposure.global;
     const forwarded = forwarding(at);
     const channels = new Map<string, { channel: string; verb: string }>();
+    const hitsReached: Hit[] = [];
+    const through: FunctionNode[] = [];
     for (const hit of reached(at)) {
+      const text = hit.text();
       if (hit.forwarder) {
-        forwarders.add(hit.forwarder);
+        through.push(hit.forwarder);
         // `file:${id}` still says something about the channel; a bare pass-through does not.
-        if (hit.text.every((part) => part === null)) continue;
+        if (text.every((part) => part === null)) continue;
       }
-      if (!exposedAs.has(hit)) exposedAs.set(hit, full);
-      const channel = shown(hit.text);
-      channels.set(`${hit.verb} ${channel}`, { channel, verb: hit.verb });
+      hitsReached.push(hit);
+      const key = `${hit.verb} ${nameKey(marked(text))}`;
+      if (!channels.has(key) && output.take()) channels.set(key, { channel: shown(text), verb: hit.verb });
     }
-    if (forwarded?.target) forwarders.add(forwarded.target);
+    if (forwarded?.target) through.push(forwarded.target);
     if (forwarded?.wrapper) exposure.passthrough.set(dotted, forwarded.wrapper);
     const arity = arityOf(at);
     const callable = arity !== null || isFunctionNode(at.node) || forwarded !== null || index.functionAt(at) !== null || at.node.type === "CallExpression";
-    exposure.members.push({ path: dotted, kind: callable ? "function" : "value", arity, channels: [...channels.values()], ...(forwarded ? { passthrough: forwarded.verb } : {}), calls: 0 });
+    const member: Member = { path: dotted, kind: callable ? "function" : "value", arity, channels: [...channels.values()], ...(forwarded ? { passthrough: forwarded.verb } : {}), calls: 0 };
+    exposure.members.push(member);
+    reaches.set(member, { hits: hitsReached, full, forwarders: through });
   };
 
   for (const site of index.sites) {
@@ -276,12 +295,18 @@ function exposures(index: Index, hits: readonly Hit[], wrappers: Map<FunctionNod
     const at = { module, scope, node: api as Node };
     if (api.type === "Identifier" && program.resolve(module, scope, api.name)?.binding.mutated) limitations.add(`Members are assigned to the exposed global ${exposure.global} after it is written; those are not listed.`);
     const whole = follow(program, at);
+    if (!output.take()) break;
     if (whole.node.type === "ObjectExpression") describe(exposure, whole, [], 0);
     else {
       describe(exposure, at, [], 0);
       if (index.functionAt(at) === null) limitations.add(`The members of the exposed global ${exposure.global} are built at run time and are not listed.`);
     }
     result.push(exposure);
+  }
+  for (const member of result.flatMap((exposure) => exposure.members)) {
+    const found = reaches.get(member);
+    for (const target of found?.forwarders ?? []) forwarders.add(target);
+    for (const hit of found?.hits ?? []) if (!exposedAs.has(hit)) exposedAs.set(hit, found?.full as string);
   }
   return { exposures: result, exposedAs, forwarders };
 }
@@ -310,7 +335,10 @@ function globalPath(scope: Scope, node: Node, globals: ReadonlySet<string>, hops
 }
 
 interface Observation {
-  channel: string;
+  /** Stands for the unshortened name: two channels that look alike once redacted stay apart. */
+  name: string;
+  /** Made only for a channel not seen before. */
+  channel: () => string;
   dynamic: boolean;
   direction: Direction;
   role: Role;
@@ -324,7 +352,8 @@ interface Observation {
 
 function observe(channelParts: (string | null)[], verb: string, side: ProcessKind, evidence: Evidence, inferred: boolean, via: string[], exposedAs?: string): Observation {
   return {
-    channel: shown(channelParts),
+    name: nameKey(marked(channelParts)),
+    channel: () => shown(channelParts),
     dynamic: channelParts.includes(null),
     ...meaning(verb),
     verb,
@@ -337,8 +366,7 @@ function observe(channelParts: (string | null)[], verb: string, side: ProcessKin
 }
 
 /** Renderer files are read one at a time, and only those that name an exposed global. */
-async function rendererCalls(source: AppSource, bundle: Bundle, exposed: readonly Exposure[], limitations: Set<string>): Promise<Observation[]> {
-  const observations: Observation[] = [];
+async function rendererCalls(source: AppSource, bundle: Bundle, exposed: readonly Exposure[], limitations: Set<string>, add: (observation: Observation) => void): Promise<void> {
   const byGlobal = new Map<string, Exposure[]>();
   for (const exposure of exposed) {
     const list = byGlobal.get(exposure.global);
@@ -346,7 +374,7 @@ async function rendererCalls(source: AppSource, bundle: Bundle, exposed: readonl
     else byGlobal.set(exposure.global, [exposure]);
   }
   const globals = new Set(byGlobal.keys());
-  if (globals.size === 0) return observations;
+  if (globals.size === 0) return;
   const members = new Map<string, Member[]>();
   for (const exposure of exposed) {
     for (const member of exposure.members) {
@@ -378,10 +406,9 @@ async function rendererCalls(source: AppSource, bundle: Bundle, exposed: readonl
       if (!wrapper || !given || given.type === "SpreadElement") return;
       const program = bundle.program;
       const parts = [...wrapper.prefix, ...textOf(program, { module, scope, node: given }), ...wrapper.suffix];
-      observations.push(observe(parts, wrapper.verb, "renderer", module.at(node.start, wrapper.verb), true, wrapper.via, path ? `${global}.${path}` : global));
+      add(observe(parts, wrapper.verb, "renderer", module.at(node.start, wrapper.verb), true, wrapper.via, path ? `${global}.${path}` : global));
     });
   }
-  return observations;
 }
 
 interface Channel {
@@ -395,27 +422,45 @@ interface Channel {
   via: string[];
 }
 
-function group(observations: readonly Observation[]): Channel[] {
+/** Takes observations one at a time, so only what will be listed is kept. */
+function grouping(output: Output): { add: (item: Observation) => void; channels: () => Channel[] } {
   const channels = new Map<string, Channel>();
   const seen = new Set<string>();
-  for (const item of observations) {
-    const key = JSON.stringify([item.channel, item.direction]);
+  const add = (item: Observation): void => {
+    const key = JSON.stringify([item.name, item.direction]);
     let channel = channels.get(key);
     if (!channel) {
-      channel = { channel: item.channel, dynamic: item.dynamic, direction: item.direction, kind: "one-way", registrations: [], uses: [], removals: [], via: [] };
+      if (!output.take("channels")) return;
+      channel = { channel: item.channel(), dynamic: item.dynamic, direction: item.direction, kind: "one-way", registrations: [], uses: [], removals: [], via: [] };
       channels.set(key, channel);
     }
     if (REQUEST_RESPONSE.test(item.verb)) channel.kind = "request-response";
-    for (const name of item.via) if (!channel.via.includes(name)) channel.via.push(name);
+    for (const name of item.via) if (channel.via.length < MAX_VIA && !channel.via.includes(name)) channel.via.push(name);
     const identity = JSON.stringify([key, item.verb, item.evidence.file, item.evidence.offset]);
-    if (seen.has(identity)) continue;
+    if (seen.has(identity) || !output.take()) return;
     seen.add(identity);
     const evidence = { ...item.evidence, note: `${item.verb}${item.inferred ? " (inferred receiver or wrapper)" : ""}${item.role !== "use" && item.exposedAs ? `, exposed as ${item.exposedAs}` : ""}` };
     if (item.role === "registration") channel.registrations.push(evidence);
     else if (item.role === "removal") channel.removals.push(evidence);
     else channel.uses.push({ evidence, side: item.side, ...(item.exposedAs ? { exposedAs: item.exposedAs } : {}), ...(item.inferred ? { confidence: "inferred" as const } : {}) });
-  }
-  return [...channels.values()].sort((a, b) => a.channel.localeCompare(b.channel) || a.direction.localeCompare(b.direction));
+  };
+  return { add, channels: () => [...channels.values()].sort((a, b) => a.channel.localeCompare(b.channel) || a.direction.localeCompare(b.direction)) };
+}
+
+/** `invoke` is only answered by `handle`, and `send` only heard by `on`: a name on both sides is not enough. */
+function mismatches(channel: Channel, computed: Set<string>): { channel: string; direction: Direction; problem: string; confidence: "inferred"; explanation: string; evidence: Evidence }[] {
+  if (channel.direction !== "renderer-to-main") return [];
+  const verb = (evidence: Evidence): string => evidence.note?.split(/[ ,]/)[0] ?? "";
+  const handled = channel.registrations.some((evidence) => /^ipcMain\.handle/.test(verb(evidence)));
+  const heard = channel.registrations.some((evidence) => !/^ipcMain\.handle/.test(verb(evidence)));
+  const invoked = channel.uses.find((use) => verb(use.evidence) === "ipcRenderer.invoke");
+  const sent = channel.uses.find((use) => /^ipcRenderer\.(?:send|sendSync|postMessage)$/.test(verb(use.evidence)));
+  const doubt = computed.has(`${channel.direction}:registration`) ? ", but some registrations have channels computed at run time" : "";
+  const report = (problem: string, evidence: Evidence) => ({ channel: channel.channel, direction: channel.direction, problem, confidence: "inferred" as const, explanation: `Both ends name the channel, but this kind of call never reaches this kind of registration${doubt}.`, evidence });
+  return [
+    ...(invoked && !handled ? [report("invoked but never handled with ipcMain.handle", invoked.evidence)] : []),
+    ...(sent && !heard ? [report("sent but never listened for with ipcMain.on", sent.evidence)] : []),
+  ];
 }
 
 function orphansOf(channels: readonly Channel[], passthrough: boolean): { channel: string; direction: Direction; problem: string; confidence: "inferred"; explanation: string; evidence: Evidence }[] {
@@ -423,6 +468,7 @@ function orphansOf(channels: readonly Channel[], passthrough: boolean): { channe
   return channels.flatMap((channel) => {
     if (channel.dynamic || channel.direction === "renderer-to-host") return [];
     const used = channel.uses.length > 0;
+    if (used && channel.registrations.length > 0) return mismatches(channel, dynamic);
     if (used === channel.registrations.length > 0) return [];
     const evidence = used ? (channel.uses[0] as Channel["uses"][number]).evidence : channel.registrations[0];
     if (!evidence) return [];
@@ -439,25 +485,29 @@ function orphansOf(channels: readonly Channel[], passthrough: boolean): { channe
 export async function analyseIpc(source: AppSource): Promise<{ data: ReturnType<typeof assemble>; limitations: string[] }> {
   const bundle = await loadBundle(source);
   const limitations = new Set(bundle.limitations);
+  const output = new Output();
   const index = indexProgram(bundle.program);
   const { hits, wrappers, truncated } = trace(index, ipcSink(index, listeners(index)));
   if (truncated) limitations.add("Wrapper inference stopped at its size limit; some channels may be missing.");
-  const { exposures: exposed, exposedAs, forwarders } = exposures(index, hits, wrappers, limitations);
+  const { exposures: exposed, exposedAs, forwarders } = exposures(index, hits, wrappers, output, limitations);
   const side = (hit: Hit): ProcessKind => bundle.kinds.get(hit.site.module.file) ?? "main";
-  const observations = hits
+  const grouped = grouping(output);
+  for (const hit of hits) {
+    const text = hit.text();
     // A forwarder that is exposed to the renderer is reported as a passthrough member, not as an unknown channel.
-    .filter((hit) => !hit.forwarder || !forwarders.has(hit.forwarder) || hit.text.some((part) => part !== null))
-    .map((hit) => observe(hit.text, hit.verb, side(hit), hit.site.module.at(hit.site.node.start), hit.inferred, hit.via, exposedAs.get(hit)));
-  observations.push(...(await rendererCalls(source, bundle, exposed, limitations)));
-  const data = assemble(bundle, observations, exposed);
+    if (hit.forwarder && forwarders.has(hit.forwarder) && text.every((part) => part === null)) continue;
+    grouped.add(observe(text, hit.verb, side(hit), hit.site.module.at(hit.site.node.start), hit.inferred, hit.via, exposedAs.get(hit)));
+  }
+  await rendererCalls(source, bundle, exposed, limitations, grouped.add);
+  const data = assemble(bundle, grouped.channels(), exposed);
+  for (const message of output.limitations()) limitations.add(message);
   const unknown = data.channels.filter((channel) => channel.dynamic).length;
   if (unknown > 0) limitations.add(`${unknown} channel entries have names that are wholly or partly computed at run time.`);
   if (data.channels.length > 0) limitations.add("Wrappers are followed through functions and imports, not through class methods or callbacks held in collections.");
   return { data, limitations: [...limitations] };
 }
 
-function assemble(bundle: Bundle, observations: readonly Observation[], exposed: readonly Exposure[]) {
-  const channels = group(observations);
+function assemble(bundle: Bundle, channels: Channel[], exposed: readonly Exposure[]) {
   const files = (kind: ProcessKind): string[] => [...bundle.kinds].filter(([, value]) => value === kind).map(([file]) => file).sort();
   return {
     files: { entry: bundle.entry, main: files("main").length, preload: files("preload"), utility: files("utility"), renderer: bundle.renderer.length },

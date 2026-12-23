@@ -1,10 +1,11 @@
 /**
  * Reading values out of parsed code without running it: aliases, object members, file paths and platform tests.
  */
+import { createHash } from "node:crypto";
 import path from "node:path";
 import { type JsProgram, type Module, type StaticText, objectProperty, propertyName, showText } from "../js/program.ts";
 import type { Node } from "../js/parse.ts";
-import type { Scope } from "../js/scope.ts";
+import type { Binding, Scope } from "../js/scope.ts";
 import { excerpt } from "../core/redact.ts";
 
 /** An expression together with where its names are looked up. */
@@ -33,20 +34,24 @@ export function unwrap(node: Node): Node {
   return node;
 }
 
+/** Told of each binding passed through; `base` when a member of its object is what is wanted. */
+export type Trail = (binding: Binding, base: boolean) => void;
+
 /** Follows names and object members to the expression they stand for; stops where that is no longer certain. */
-export function follow(program: JsProgram, at: Located, hops = 0, budget: Budget = budgetOf()): Located {
+export function follow(program: JsProgram, at: Located, hops = 0, budget: Budget = budgetOf(), trail?: Trail, base = false): Located {
   const node = unwrap(at.node);
   const here = { ...at, node };
   if (spent(budget, hops)) return here;
   if (node.type === "Identifier") {
     const resolved = program.resolve(at.module, at.scope, node.name);
+    if (resolved) trail?.(resolved.binding, base);
     const value = resolved?.binding.value;
     if (!resolved || !value || value === node) return here;
-    let current = follow(program, { module: resolved.module, scope: resolved.binding.valueScope, node: value }, hops + 1, budget);
+    let current = follow(program, { module: resolved.module, scope: resolved.binding.valueScope, node: value }, hops + 1, budget, trail, base || resolved.binding.path.length > 0);
     for (const key of resolved.binding.path) {
       const property = current.node.type === "ObjectExpression" ? objectProperty(current.node, key) : null;
       if (!property) return here;
-      current = follow(program, { ...current, node: property }, hops + 1, budget);
+      current = follow(program, { ...current, node: property }, hops + 1, budget, trail, base);
     }
     return current;
   }
@@ -54,14 +59,18 @@ export function follow(program: JsProgram, at: Located, hops = 0, budget: Budget
     const key = propertyName(node);
     if (key === null) return here;
     // Something assigns to this object's properties, so the written value may not be the current one.
-    if (node.object.type === "Identifier" && program.resolve(at.module, at.scope, node.object.name)?.binding.mutated) return here;
-    const object = follow(program, { ...at, node: node.object }, hops + 1, budget);
+    const holder = node.object.type === "Identifier" ? program.resolve(at.module, at.scope, node.object.name)?.binding : null;
+    if (holder?.mutated) {
+      trail?.(holder, true);
+      return here;
+    }
+    const object = follow(program, { ...at, node: node.object }, hops + 1, budget, trail, true);
     const property = object.node.type === "ObjectExpression" ? objectProperty(object.node, key) : null;
-    return property ? follow(program, { ...object, node: property }, hops + 1, budget) : here;
+    return property ? follow(program, { ...object, node: property }, hops + 1, budget, trail, base) : here;
   }
   if (node.type === "CallExpression" && node.callee.type === "MemberExpression" && node.callee.object.type === "Identifier" && node.callee.object.name === "Object" && propertyName(node.callee) === "freeze") {
     const [first] = node.arguments;
-    if (first && first.type !== "SpreadElement") return follow(program, { ...at, node: first }, hops + 1, budget);
+    if (first && first.type !== "SpreadElement") return follow(program, { ...at, node: first }, hops + 1, budget, trail, base);
   }
   return here;
 }
@@ -92,10 +101,22 @@ function written(program: JsProgram, at: Located, hops: number, budget: Budget):
   return { parts: program.text(found.module, found.scope, node) ?? [null], isString: node.type === "Literal" && typeof node.value === "string" };
 }
 
-/** Text for output, with a marker for each unknown part. */
+/** The whole text with a marker for each unknown part. Names are compared on this, never on what is shown. */
+export function marked(parts: StaticText): string {
+  return showText(parts.filter((part, index) => part !== null || parts[index - 1] !== null));
+}
+
+/** What a name is compared by. Long ones are hashed, so thousands of them are not all held in memory. */
+export function nameKey(text: string): string {
+  return text.length <= 200 ? text : `${text.length}:${createHash("sha256").update(text, "utf16le").digest("base64")}`;
+}
+
+/** Text for output: redacted and shortened. */
 export function shown(parts: StaticText, max = 120): string {
-  const merged = showText(parts.filter((part, index) => part !== null || parts[index - 1] !== null));
-  return excerpt(merged, max);
+  const text = marked(parts);
+  const short = excerpt(text, max);
+  // A slice keeps the whole of a long text alive, so it is copied.
+  return text.length > 4 * max ? Buffer.from(short, "utf16le").toString("utf16le") : short;
 }
 
 export function constantOf(program: JsProgram, at: Located): string | null {
@@ -183,25 +204,44 @@ function isPlatform(program: JsProgram, at: Located): boolean {
   return program.packageMember(module, scope, node.object)?.source === "process";
 }
 
-/** "darwin", or "not darwin", when a test compares process.platform with a literal; null for any other test. */
-export function platformOf(program: JsProgram, at: Located, hops = 0, budget: Budget = budgetOf()): { platform: string; negated: boolean } | null {
+interface Platform {
+  platform: string;
+  negated: boolean;
+  /** The platform is required, but so is something else. */
+  partial: boolean;
+}
+
+/** The platform test in a condition that compares process.platform with a literal; null for any other. */
+export function platformOf(program: JsProgram, at: Located, hops = 0, budget: Budget = budgetOf()): Platform | null {
   if (spent(budget, hops)) return null;
   const found = follow(program, at, 0, budget);
   const { node } = found;
   const recurse = (child: Node) => platformOf(program, { ...found, node: child }, hops + 1, budget);
   if (node.type === "UnaryExpression" && node.operator === "!") {
     const inner = recurse(node.argument);
-    return inner && { platform: inner.platform, negated: !inner.negated };
+    // The negation of `mac && beta` also holds on a Mac.
+    return inner && !inner.partial ? { ...inner, negated: !inner.negated } : null;
   }
   // In `a && b` the platform part is still required for the whole to hold.
-  if (node.type === "LogicalExpression" && node.operator === "&&") return recurse(node.left) ?? recurse(node.right);
+  if (node.type === "LogicalExpression" && node.operator === "&&") {
+    const part = recurse(node.left) ?? recurse(node.right);
+    return part && { ...part, partial: true };
+  }
   if (node.type !== "BinaryExpression" || !/^[!=]==?$/.test(node.operator) || node.left.type === "PrivateIdentifier") return null;
   for (const [side, other] of [[node.left, node.right], [node.right, node.left]] as const) {
     if (other.type === "Literal" && typeof other.value === "string" && /^(darwin|win32|linux)$/.test(other.value) && isPlatform(program, { ...found, node: side })) {
-      return { platform: other.value, negated: node.operator.startsWith("!") };
+      return { platform: other.value, negated: node.operator.startsWith("!"), partial: false };
     }
   }
   return null;
+}
+
+/** A condition as words: "darwin", "not win32", or "(computed)" when the platform does not decide it. */
+export function conditionOf(program: JsProgram, at: Located, negate = false): string {
+  const found = platformOf(program, at);
+  if (!found || (negate && found.partial)) return COMPUTED;
+  const words = found.negated !== negate ? `not ${found.platform}` : found.platform;
+  return found.partial ? `${words} and another condition` : words;
 }
 
 /** A property of an object literal as written, looking through spreads that can be seen. */
