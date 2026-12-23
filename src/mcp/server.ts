@@ -4,21 +4,14 @@ import type { Operation } from "../core/operation.ts";
 import type { Policy } from "../core/policy.ts";
 import { describeError, runOperation } from "../core/run.ts";
 import { VERSION } from "../core/version.ts";
-import { outline } from "../core/view.ts";
+import { type View, outline, viewSchema } from "../core/view.ts";
 import { operations } from "../registry.ts";
 
 const delivery = {
-  view: z
-    .strictObject({
-      pointer: z.string().optional().describe("JSON pointer into the result, for example /entries"),
-      contains: z.string().optional().describe("Keep only list rows whose JSON contains this text, ignoring case"),
-      offset: z.number().int().min(0).optional(),
-      limit: z.number().int().min(1).optional(),
-    })
-    .optional()
-    .describe("Return part of the result: pick a value, filter its rows, then page"),
-  output_file: z.string().optional().describe("Also save the complete result as JSON here; needs a write root"),
+  view: viewSchema.optional().describe("Return part of the result: pick a value, filter its rows, then page"),
+  output_file: z.string().optional().describe("Also save the complete result as JSON here, replacing the file if it exists; needs a write root"),
 };
+const MAX_LIMITATIONS = 20;
 
 export interface ServerOptions {
   policy: Policy;
@@ -43,22 +36,19 @@ export function createServer({ policy, maxResponseBytes = 100_000, tools = opera
       {
         title: operation.title,
         description: operation.description,
-        inputSchema: { ...operation.input.shape, ...delivery },
-        annotations: { readOnlyHint: !operation.writes, destructiveHint: false, idempotentHint: !operation.writes, openWorldHint: false },
+        inputSchema: z.strictObject({ ...operation.input.shape, ...delivery }),
+        // With a write root, output_file lets every tool write.
+        annotations: { readOnlyHint: !canWrite, destructiveHint: canWrite, openWorldHint: false },
       },
       async (args: Record<string, unknown>) => {
         const { view, output_file: outputFile, ...input } = args;
         try {
-          const envelope = await runOperation(operation, input, { policy }, { view: (view ?? {}) as object, outputFile: outputFile as string | undefined });
+          const complete = await runOperation(operation, input, { policy }, { view: (view ?? {}) as View, outputFile: outputFile as string | undefined });
+          // Limitations cannot be paged, so a long list must not crowd out the result.
+          const envelope = { ...complete, limitations: complete.limitations.slice(0, MAX_LIMITATIONS).map((text) => text.slice(0, 500)), ...(complete.limitations.length > MAX_LIMITATIONS ? { limitationCount: complete.limitations.length } : {}) };
           let text = JSON.stringify(envelope);
           if (Buffer.byteLength(text) > maxResponseBytes) {
-            text = JSON.stringify({
-              ...envelope,
-              limitations: envelope.limitations.slice(0, 20),
-              limitationCount: envelope.limitations.length,
-              value: outline(envelope.value),
-              tooLarge: `The result is larger than ${maxResponseBytes} bytes. Ask again with view.pointer, view.contains and view.limit.`,
-            });
+            text = JSON.stringify({ ...envelope, value: outline(envelope.value), tooLarge: `The result is larger than ${maxResponseBytes} bytes. Ask again with view.pointer, view.contains and view.limit.` });
           }
           return { content: [{ type: "text" as const, text }] };
         } catch (error) {

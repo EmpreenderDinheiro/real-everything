@@ -4,6 +4,7 @@ import type { Operation } from "../core/operation.ts";
 import { UNRESTRICTED } from "../core/policy.ts";
 import { describeError, runOperation } from "../core/run.ts";
 import { VERSION } from "../core/version.ts";
+import { type View, viewSchema } from "../core/view.ts";
 import { MCP_HELP, startMcp } from "../mcp/start.ts";
 import { operations } from "../registry.ts";
 
@@ -85,7 +86,7 @@ export async function runCli(argv: readonly string[], io: Io): Promise<number> {
   const { properties } = describe(operation);
   const input: Record<string, unknown> = {};
   let parsed: ReturnType<typeof parseArgs>;
-  let view: { pointer?: string; contains?: string; offset?: number; limit?: number };
+  let view: View;
   try {
     parsed = parseArgs({
       args: [...rest],
@@ -116,12 +117,12 @@ export async function runCli(argv: readonly string[], io: Io): Promise<number> {
       input[key] = Array.isArray(value) ? value.map((item) => convert(key, String(item), property.items?.type)) : typeof value === "string" ? convert(key, value, property.type) : value;
     }
     const { pointer, contains, offset, limit } = parsed.values as Record<string, string | undefined>;
-    view = {
-      ...(pointer === undefined ? {} : { pointer }),
-      ...(contains === undefined ? {} : { contains }),
-      ...(offset === undefined ? {} : { offset: convert("offset", offset, "integer") as number }),
-      ...(limit === undefined ? {} : { limit: convert("limit", limit, "integer") as number }),
-    };
+    view = viewSchema.parse({
+      pointer,
+      contains,
+      offset: offset === undefined ? undefined : convert("offset", offset, "integer"),
+      limit: limit === undefined ? undefined : convert("limit", limit, "integer"),
+    });
   } catch (error) {
     io.err(`${describeError(error).message}\nRun rev ${operation.name.replaceAll(".", " ")} --help for usage.\n`);
     return 2;
