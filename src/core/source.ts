@@ -59,7 +59,8 @@ async function openAsarSource(file: string, installRoot: string | null): Promise
   };
 }
 
-async function openDirectorySource(root: string): Promise<AppSource> {
+/** Every file under a directory, in order of name. */
+export async function listFiles(root: string): Promise<{ files: SourceFile[]; problems: string[] }> {
   const files: SourceFile[] = [];
   const problems: string[] = [];
   const pending = [""];
@@ -77,6 +78,11 @@ async function openDirectorySource(root: string): Promise<AppSource> {
     }
   }
   files.sort((a, b) => (a.path < b.path ? -1 : 1));
+  return { files, problems };
+}
+
+async function openDirectorySource(root: string): Promise<AppSource> {
+  const { files, problems } = await listFiles(root);
   const known = new Map(files.map((file) => [file.path, file.size]));
   const read = async (name: string): Promise<Buffer> => {
     const size = known.get(name);
