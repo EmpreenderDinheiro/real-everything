@@ -50,7 +50,7 @@ test("programs are named by absolute path and start beside their configuration",
   const relative = await configure(t, entry({ command: "node" }));
   await assert.rejects(loadBackends(relative.file), { code: "bad_config", message: /absolute path/ });
   const good = await configure(t, entry());
-  await assert.rejects(loadBackends(path.relative(process.cwd(), good.file)), { code: "bad_config", message: /absolute path/ });
+  await assert.rejects(loadBackends(path.join("tools", path.basename(good.file))), { code: "bad_config", message: /absolute path/ });
   const { root, text } = await ask(t, {});
   assert.equal(await realpath(text), path.join(root, "tools"));
 });
