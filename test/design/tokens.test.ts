@@ -288,3 +288,27 @@ test("a value given up at a limit is counted, and its fallback is not taken for 
   assert.equal(data.spacing.find((row: any) => row.value === "9px").count, 2);
   assert.ok(!limitations.some((line) => line.includes("too long to follow")));
 });
+
+test("inherited values and cycles do not lend their fallbacks", async (t) => {
+  const css = `
+    .a{--x:inherit;--b:var(--x);gap:var(--b,1px)}
+    :root{--c:var(--d,2px);--d:var(--c)} .c{gap:var(--c,3px)} .d{gap:var(--d,3px)}
+    :root{--e:var(--f,4px);--f:var(--g);--g:var(--f,5px)} .e{gap:var(--e)}
+    :root{--h:var(--h,6px) var(--none,7px);--i:var(--h,8px)} .i{gap:var(--i)}`;
+  const { data, limitations } = await tokens(t, { "a.css": css });
+  assert.deepEqual(Object.fromEntries(data.spacing.map((row: any) => [row.value, row.count])), { "3px": 2, "4px": 1, "8px": 1 });
+  assert.ok(limitations.some((line) => line.startsWith("1 declarations use a var()") && line.includes("inherited")));
+});
+
+test("a cycle is seen from its own definitions and past a missing name", async (t) => {
+  const css = `
+    :root{--c:var(--d,#123456);--d:var(--c);--h:var(--h,6px)}
+    :root{--a:var(--b,5px);--b:var(--none) var(--a)} .a{gap:var(--a,9px)}
+    :root{--k:var(--l,5px);--l:var(--m) var(--k,1px);--m:var(--l,2px)} .k{gap:var(--k,9px)}
+    :root{--ok:1px;--z:var(--ok,var(--z))} .z{gap:var(--z)}`;
+  const { data } = await tokens(t, { "a.css": css });
+  assert.deepEqual(Object.fromEntries(data.spacing.map((row: any) => [row.value, row.count])), { "9px": 2, "1px": 1 });
+  assert.deepEqual(data.colors, []);
+  const rows = Object.fromEntries(data.customProperties.map((row: any) => [row.name, row.resolved]));
+  assert.deepEqual(rows, { "--c": false, "--d": false, "--h": false, "--a": false, "--b": false, "--k": false, "--l": false, "--m": false, "--ok": true, "--z": true });
+});

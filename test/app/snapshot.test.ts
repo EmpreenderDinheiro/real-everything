@@ -116,6 +116,8 @@ test("files whose names are hidden are still told apart", async (t) => {
     const { files: found } = (await compare(at(before), at("new.asar"))).data;
     assert.deepEqual([found.added.length, found.removed.map((file: any) => file.size), found.changed.map((file: any) => [file.before, file.after])], [0, [3], [[2, 4]]]);
   }
-  await writeFile(at("huge.json"), `[${"{},".repeat(3_000_001)}{}]`);
-  await assert.rejects(compare(at("huge.json"), at("new.asar")), { code: "too_large" });
+  for (const huge of [`[${"1,".repeat(3_000_001)}1]`, `${"[".repeat(3_000_001)}${"]".repeat(3_000_001)}`]) {
+    await writeFile(at("huge.json"), huge);
+    await assert.rejects(compare(at("huge.json"), at("new.asar")), { code: "too_large" });
+  }
 });

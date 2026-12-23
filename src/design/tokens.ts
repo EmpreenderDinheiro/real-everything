@@ -217,26 +217,33 @@ const STEP_COST = 100;
 
 /** Given up at a limit. It has a value, so neither a fallback nor "not defined" may stand in for it. */
 const CUT = Symbol("cut");
-type Resolved = string | typeof CUT | null;
+/** What the parent element has, which is not known here: a fallback would be a guess. */
+const INHERITED = Symbol("inherited");
+type Resolved = string | typeof CUT | typeof INHERITED | null;
 
 /** Follows var() chains. A visited set stops cycles, and budgets stop exponential expansion and hopeless chains. */
-export function resolver(): (value: string, context: Context) => Resolved {
+/** `own` is the name being defined, if any: a value that leads back to it is a cycle. */
+export function resolver(): (value: string, context: Context, own?: string) => Resolved {
   const memo = new Map<string, string>();
   /** Whole values, failures included, so a hopeless chain used by many rules is followed once. */
   const results = new Map<string, Resolved>();
   let total = MAX_TOTAL_TEXT;
-  const resolve = (value: string, context: Context): Resolved => {
+  const resolve = (value: string, context: Context, own?: string): Resolved => {
     let budget = 200;
     let characters = MAX_VALUE_TEXT;
-    const visiting = new Set<string>();
+    /** Names being followed, with their depth. */
+    const visiting = new Map<string, number>();
+    /** Depth of the outermost name of a cycle that is being left. */
+    let loop = Infinity;
+    if (own !== undefined) visiting.set(own, 0);
     const expand = (text: string): Resolved => {
       if (!text.includes("var(")) return text.length > MAX_VALUE ? CUT : text;
       if (text.length > 4000 || budget-- <= 0 || (characters -= text.length) < 0 || (total -= text.length + STEP_COST) < 0) return CUT;
       const parsed = valueParser(text);
-      let failed = false;
-      let cut = false;
+      /** Set to what the whole text comes to when one of its var() has no text. */
+      let stopped: Exclude<Resolved, string> | undefined;
       parsed.walk((node) => {
-        if (failed || cut || node.type !== "function" || node.value.toLowerCase() !== "var") return;
+        if (node.type !== "function" || node.value.toLowerCase() !== "var") return;
         const name = node.nodes[0]?.value ?? "";
         const comma = node.nodes.findIndex((part) => part.type === "div" && part.value === ",");
         const fallback = comma < 0 ? null : valueParser.stringify(node.nodes.slice(comma + 1));
@@ -244,47 +251,45 @@ export function resolver(): (value: string, context: Context) => Resolved {
         const key = `${context.key}\n${name}`;
         const known = memo.get(key);
         const next = known === undefined ? context.get(name) : undefined;
-        // What the parent element has is not known here, so a fallback would be a guess.
-        if (next !== undefined && /^inherit(?:\s*!important)?$/i.test(next)) {
-          failed = true;
-          return false;
-        }
+        const depth = visiting.get(name);
         if (known !== undefined) result = known;
-        else if (next !== undefined && !visiting.has(name)) {
-          if (visiting.size >= 32) {
-            cut = true;
-            return false;
-          }
-          visiting.add(name);
+        else if (next !== undefined && /^inherit(?:\s*!important)?$/i.test(next)) result = INHERITED;
+        else if (depth !== undefined) loop = Math.min(loop, depth);
+        else if (next !== undefined && visiting.size >= 32) result = CUT;
+        else if (next !== undefined) {
+          const level = visiting.size;
+          visiting.set(name, level);
           result = expand(next);
           visiting.delete(name);
+          // No name in a cycle has a value, whatever fallbacks the cycle has inside; one outside still counts.
+          if (loop <= level) {
+            if (result !== CUT) result = null;
+            if (loop === level) loop = Infinity;
+          }
           // Only successes are remembered: a failure may depend on the path taken.
           if (typeof result === "string") memo.set(key, result);
         }
         if (result === null && fallback !== null) result = expand(fallback);
-        if (result === CUT) {
-          cut = true;
-          return false;
-        }
-        if (result === null) {
-          failed = true;
+        if (typeof result !== "string") {
+          // The rest is still read, because it may close a cycle. A missing value decides, whatever else there is.
+          if (stopped !== null) stopped = result;
           return false;
         }
         Object.assign(node, { type: "word", value: result, nodes: undefined });
         return false;
       });
-      if (cut) return CUT;
-      if (failed) return null;
+      if (stopped !== undefined) return stopped;
       const result = parsed.toString().trim();
       return result.length > MAX_VALUE ? CUT : result;
     };
-    return expand(value);
+    const result = expand(value);
+    return own !== undefined && loop === 0 && result !== CUT ? null : result;
   };
-  return (value, context) => {
+  return (value, context, own) => {
     if (!value.includes("var(")) return value.length > MAX_VALUE ? CUT : value;
-    const key = `${context.key}\n${value}`;
+    const key = `${context.key}\n${own ?? ""}\n${value}`;
     let result = results.get(key);
-    if (result === undefined) results.set(key, (result = resolve(value, context)));
+    if (result === undefined) results.set(key, (result = resolve(value, context, own)));
     return result;
   };
 }
@@ -691,9 +696,9 @@ export const designTokens = defineOperation({
       let unlisted = 0;
       for (const definition of definitions) {
         if (definition.name.startsWith("--tw-")) continue;
-        const resolved = resolve(definition.raw, definition.context);
+        const resolved = resolve(definition.raw, definition.context, definition.name);
         if (resolved === CUT) tooLong += 1;
-        const full = resolved === CUT ? null : resolved;
+        const full = typeof resolved === "string" ? resolved : null;
         const value = shown(full ?? definition.raw);
         const name = printable(definition.name, 80);
         if (value === null || name === null || (full !== null && KEYWORD.test(full))) continue;
@@ -729,9 +734,9 @@ export const designTokens = defineOperation({
           tooLong += 1;
           continue;
         }
-        if (value === null) {
+        if (value === null || value === INHERITED) {
           // Unresolved Tailwind plumbing is expected and says nothing about the design.
-          if (!use.value.includes("--tw-")) measures.unresolved += 1;
+          if (value === INHERITED || !use.value.includes("--tw-")) measures.unresolved += 1;
           continue;
         }
         const plain = value.replace(/\s*!important$/i, "");
@@ -751,7 +756,7 @@ export const designTokens = defineOperation({
 
       if (all.length > selected.length) limitations.push(`${all.length - selected.length} stylesheets or pages under node_modules were not read; set include_node_modules to read them.`);
       if (files.length === 0) limitations.push("No CSS files or style blocks in the target.");
-      if (measures.unresolved > 0) limitations.push(`${measures.unresolved} declarations use a var() with no value in their rule, theme or :root, or in a cycle, and were not measured.`);
+      if (measures.unresolved > 0) limitations.push(`${measures.unresolved} declarations use a var() with no value in their rule, theme or :root, with an inherited one, or in a cycle, and were not measured.`);
       if (tooLong > 0) limitations.push(`${tooLong} declarations have a value of over ${MAX_VALUE} characters or a var() chain that is too long to follow, and were not measured.`);
       if (measures.longCalc > 0) limitations.push(`${measures.longCalc} computed lengths are too long to report and were not measured.`);
       if (firstThemeOnly > 0) limitations.push(`${firstThemeOnly} declarations under lists of themes are recorded under the first theme only: copies for the others stop at ${MAX_THEME_COPIES}.`);
