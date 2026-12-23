@@ -134,3 +134,36 @@ test("cycles and multiplying chains end quickly", () => {
   argumentsOf(`const v0='ab';${levels}f(v15)`);
   assert.ok(Date.now() - started < 1000);
 });
+
+/** The known text of the last argument of the last call in main.js. */
+function lastText(files: Record<string, string>): string | null {
+  const loaded = program(files);
+  const module = loaded.modules.get("main.js");
+  assert.ok(module);
+  let result: string | null = null;
+  walk(module.ast, module.scopes, (node, scope) => {
+    const last = node.type === "CallExpression" ? node.arguments.at(-1) : undefined;
+    if (last) result = loaded.constant(module, scope, last);
+  });
+  return result;
+}
+
+test("an assigned value is read in the scope where it was assigned", () => {
+  assert.deepEqual(callees({ "main.js": 'let a; const e = require("electron"); function init() { const e = require("fs"); a = e } a.app.quit()' }), [null]);
+  assert.deepEqual(callees({ "main.js": 'let a; const e = require("fs"); function init() { const e = require("electron"); a = e } a.app.quit()' }), ["app.quit"]);
+  assert.deepEqual(callees({ "main.js": 'const e = require("fs"); { const e = require("electron"); var a = e } a.app.quit()' }), ["app.quit"]);
+  assert.equal(lastText({ "main.js": 'let c; const e = "outer"; function init(e) { c = e } f(c)' }), null);
+  assert.equal(lastText({ "main.js": 'let c; const e = "outer"; function init() { const e = "inner"; c = e } f(c)' }), "inner");
+});
+
+test("a table that any code writes to is not trusted", () => {
+  assert.equal(lastText({ "main.js": 'const K = { open: "a" }; f(K.open)' }), "a");
+  for (const write of ["Object.assign(K, o)", '[K.open] = ["b"]', "for (K.open of l);", '({ x: K.open } = o)', 'const A = K; A.open = "b"', "delete K.open", 'let A = K; A.open = "b"; A = z']) {
+    assert.equal(lastText({ "main.js": `const K = { open: "a" }; ${write}; f(K.open)` }), null, write);
+  }
+  const table = 'const K = { open: "a" }; export { K }';
+  assert.equal(lastText({ "main.js": 'import { K } from "./k.js"; f(K.open)', "k.js": table }), "a");
+  for (const [write, code] of [["import", 'import { K as k } from "./k.js"; k.open = "b"'], ["namespace", 'import * as n from "./k.js"; n.K.open = "b"'], ["namespace call", 'import * as n from "./k.js"; Object.assign(n.K, o)']] as const) {
+    assert.equal(lastText({ "main.js": 'import { K } from "./k.js"; f(K.open)', "k.js": table, "other.js": code }), null, write);
+  }
+});

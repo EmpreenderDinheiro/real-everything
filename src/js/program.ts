@@ -30,6 +30,37 @@ export class JsProgram {
   constructor(modules: Iterable<Module>, problems: string[] = []) {
     this.modules = new Map([...modules].map((module) => [module.file, module]));
     this.problems = problems;
+    this.shareMutations();
+  }
+
+  /** A write through an import or an alias changes the object at its origin too. */
+  private shareMutations(): void {
+    const pending: Resolved[] = [];
+    for (const module of this.modules.values()) {
+      for (const scope of new Set([module.scopes.root, ...module.scopes.byNode.values()])) {
+        for (const binding of scope.bindings.values()) if (binding.mutated) pending.push({ module, binding });
+      }
+    }
+    const seen = new Set<Binding>();
+    for (let current = pending.pop(); current; current = pending.pop()) {
+      const { module, binding } = current;
+      if (seen.has(binding)) continue;
+      seen.add(binding);
+      binding.mutated = true;
+      const { imported } = binding;
+      for (const alias of binding.aliases) {
+        const origin = this.resolve(module, alias.scope, alias.name);
+        if (origin) pending.push(origin);
+      }
+      if (imported?.name === "*") {
+        // Which export was written to is not recorded, so all of them count.
+        const target = this.resolveSpecifier(module, imported.source);
+        for (const name of target?.exports.keys() ?? []) {
+          const origin = this.resolveExport(target as Module, name, 0);
+          if (origin) pending.push(origin);
+        }
+      } else if (imported) pending.push(this.followImport(current, 0));
+    }
   }
 
   static async load(source: AppSource, files: readonly string[]): Promise<JsProgram> {
@@ -92,7 +123,7 @@ export class JsProgram {
           return { source: binding.imported.source.replace(/^node:/, ""), path: whole ? [] : [binding.imported.name] };
         }
         if (!binding.value) return null;
-        const base = this.packageMember(resolved.module, binding.scope, binding.value, hops + 1);
+        const base = this.packageMember(resolved.module, binding.valueScope, binding.value, hops + 1);
         return base && { source: base.source, path: [...base.path, ...binding.path].filter((part) => part !== "default") };
       }
       case "MemberExpression": {
@@ -144,7 +175,7 @@ export class JsProgram {
     const resolved = this.resolve(module, scope, node.name);
     const value = resolved?.binding.value;
     if (!resolved || !value || resolved.binding.path.length > 0) return null;
-    return this.functionOf(resolved.module, resolved.binding.scope, value, hops + 1);
+    return this.functionOf(resolved.module, resolved.binding.valueScope, value, hops + 1);
   }
 
   /** Text an expression evaluates to without running it; null when nothing about it is known. */
@@ -178,7 +209,7 @@ export class JsProgram {
       case "Identifier": {
         const resolved = this.resolve(module, scope, node.name);
         if (!resolved?.binding.value || resolved.binding.path.length > 0) return null;
-        return next(resolved.binding.value, resolved.module, resolved.binding.scope);
+        return next(resolved.binding.value, resolved.module, resolved.binding.valueScope);
       }
       case "MemberExpression": {
         const key = propertyName(node);
@@ -187,7 +218,7 @@ export class JsProgram {
         const object = resolved?.binding.value;
         if (!resolved || object?.type !== "ObjectExpression" || resolved.binding.path.length > 0 || resolved.binding.mutated) return null;
         const property = objectProperty(object, key);
-        return property && next(property, resolved.module, resolved.binding.scope);
+        return property && next(property, resolved.module, resolved.binding.valueScope);
       }
       default:
         return null;

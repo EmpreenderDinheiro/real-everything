@@ -82,7 +82,7 @@ export const asarExtract = defineOperation({
       const selected = archive.entries.filter((entry) => pattern?.test(entry.path) ?? true);
       const total = selected.reduce((sum, entry) => sum + entry.size, 0);
       if (total > input.max_bytes) throw new RevError("too_large", `Selected files hold ${total} bytes, more than max_bytes.`);
-      const limitations = [...archive.problems];
+      const limitations: string[] = [];
       const written = new Set<string>();
       let bytes = 0;
       await mkdir(output, { recursive: true });
@@ -99,7 +99,7 @@ export const asarExtract = defineOperation({
         }
         let content: Buffer;
         try {
-          content = await archive.read(entry);
+          content = await archive.read(entry, input.max_bytes - bytes);
         } catch (error) {
           limitations.push(`Could not read ${entry.path}: ${errorMessage(error)}`);
           continue;
@@ -118,7 +118,7 @@ export const asarExtract = defineOperation({
         written.add(key);
         bytes += content.length;
       }
-      return { data: { output, files: written.size, bytes }, limitations };
+      return { data: { output, files: written.size, bytes }, limitations: [...archive.problems, ...limitations] };
     } finally {
       await archive.close();
     }

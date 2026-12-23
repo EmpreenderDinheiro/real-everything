@@ -91,3 +91,18 @@ test("redaction covers common spellings and stays linear", () => {
   for (const unit of ["eyJ-", "a.", "://", "ya29.", "token ", "sk-", "-----BEGIN ", "xoxb-"]) redact(unit.repeat(Math.ceil(400_000 / unit.length)));
   assert.ok(Date.now() - started < 3000, `took ${Date.now() - started} ms`);
 });
+
+test("redaction finds secrets inside longer runs", () => {
+  const body = "a1B2".repeat(8);
+  for (const secret of [`sk-live-${body}`, `ghp_${body}`, `AIza${body}`, `eyJ${body}.${body}.${body}`, `eyJ${body}.${"p".repeat(20_000)}.${body}`]) {
+    for (const prefix of ["", "x-", "id_"]) assert.ok(!redact(`${prefix}${secret}`).includes(body), prefix + secret.slice(0, 12));
+  }
+  assert.equal(redact("https://user:p@ss@host/x"), "https://[redacted]@host/x");
+  assert.equal(redact("https://host/@user and https://host?mail=a@b.c"), "https://host/@user and https://host?mail=a@b.c");
+  assert.equal(redact("postgres://user:pa#ss?`1234@host/db"), "postgres://[redacted]@host/db");
+  for (const harmless of ["sk_X509_NAME_ENTRY_pop_free", "css/sk-loading-spinner-container.css", "lang-sk-translations-bundle.js", 'credentials:"same-origin"', "cancellationToken=createSource()"]) assert.equal(redact(harmless), harmless);
+  assert.equal(redact("task-manager-with-a-long-name"), "task-manager-with-a-long-name");
+  const started = performance.now();
+  for (const unit of ["://", "://a:", "eyJ-", "-eyJaaaaaaaa", ".eyJaaaaaaaa", "sk-", "-xoxb-"]) redact(unit.repeat(Math.ceil(1_000_000 / unit.length)));
+  assert.ok(performance.now() - started < 3000);
+});
