@@ -48,6 +48,7 @@ test("views pick, filter and page", () => {
   assert.deepEqual(applyView(data, { pointer: "/rows", contains: "one", limit: 1 }), { value: [{ n: "One" }], page: { total: 3, matched: 2, offset: 0, returned: 1, nextOffset: 1 } });
   assert.equal(applyView(data, { pointer: "/rows", offset: 2 }).page?.nextOffset, null);
   assert.equal(applyView(data, { pointer: "/a~1b" }).value, 1);
+  assert.deepEqual(applyView(data, { pointer: "rows" }), applyView(data, { pointer: "/rows" }));
   assert.throws(() => applyView(data, { pointer: "/nope" }), /Available: rows/);
   assert.throws(() => applyView(data, { pointer: "/constructor" }), { code: "bad_pointer" });
   assert.throws(() => applyView(data, { limit: 1 }), { code: "not_a_list" });

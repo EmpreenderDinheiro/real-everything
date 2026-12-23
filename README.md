@@ -55,7 +55,7 @@ Every command prints JSON with the result and its `limitations`: what the analys
 narrowed or saved:
 
 ```sh
-rev asar list app.asar --pointer /entries --contains preload --limit 20
+rev asar list app.asar --pointer entries --contains preload --limit 20
 rev app snapshot "C:/Program Files/Some App" --out some-app-1.4.json
 rev app diff some-app-1.4.json "C:/Program Files/Some App"
 ```

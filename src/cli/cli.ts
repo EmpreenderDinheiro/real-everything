@@ -22,7 +22,7 @@ interface Property {
 }
 
 const VIEW_HELP = `Result options (every command):
-  --pointer <p>     Pick part of the result by JSON pointer, for example /entries
+  --pointer <p>     Pick part of the result by JSON pointer, for example entries
   --contains <t>    Keep only list rows whose JSON contains this text
   --offset <n>      Skip rows
   --limit <n>       Return at most this many rows

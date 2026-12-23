@@ -3,7 +3,7 @@ import { RevError } from "./types.ts";
 
 /** Narrows a large result: pick a part by JSON pointer, keep matching rows, then page. */
 export const viewSchema = z.strictObject({
-  pointer: z.string().optional().describe("JSON pointer into the result, for example /entries"),
+  pointer: z.string().optional().describe("JSON pointer into the result, for example /entries; the first slash is optional"),
   contains: z.string().optional().describe("Keep only list rows whose JSON contains this text, ignoring case"),
   offset: z.int().min(0).optional().describe("Rows to skip"),
   limit: z.int().min(1).optional().describe("Rows to return at most"),
@@ -22,7 +22,9 @@ export function isEmptyView(view: View): boolean {
 
 export function applyView(data: unknown, view: View): Page {
   let value = data;
-  for (const raw of (view.pointer ?? "").split("/").slice(1)) {
+  const pointer = view.pointer ?? "";
+  // Git Bash on Windows rewrites arguments that start with a slash, so the first one may be left out.
+  for (const raw of pointer === "" ? [] : pointer.replace(/^\//, "").split("/")) {
     const key = raw.replaceAll("~1", "/").replaceAll("~0", "~");
     if (value === null || typeof value !== "object" || !Object.hasOwn(value, key)) {
       const available = value !== null && typeof value === "object" && !Array.isArray(value) ? ` Available: ${Object.keys(value).slice(0, 40).join(", ")}` : "";

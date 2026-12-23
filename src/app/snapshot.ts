@@ -211,7 +211,7 @@ export function snapshotOperations(sections: readonly Operation[]): Operation[] 
     const { bytes } = await readTarget(context.policy, input, MAX_SNAPSHOT_BYTES);
     // Counted first, because millions of tiny values need far more memory than their text.
     let values = 0;
-    for (const byte of bytes) if (byte === 0x2c) values += 1;
+    for (const byte of bytes) if (byte === 0x2c || byte === 0x5b || byte === 0x7b) values += 1;
     if (values > MAX_SNAPSHOT_VALUES) throw new RevError("too_large", `${input} holds more than ${MAX_SNAPSHOT_VALUES} values.`);
     let value: unknown;
     try {
