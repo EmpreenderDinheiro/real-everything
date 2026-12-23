@@ -301,8 +301,8 @@ function processCall(program: JsProgram, at: Located): string | null {
   if (value?.value?.type !== "CallExpression") return null;
   const [first] = value.value.arguments;
   if (!first || first.type === "SpreadElement") return null;
-  const wrapped = program.packageMember(at.module, value.scope, first);
-  const by = value.value.callee.type === "Super" ? null : program.packageMember(at.module, value.scope, value.value.callee);
+  const wrapped = program.packageMember(at.module, value.valueScope, first);
+  const by = value.value.callee.type === "Super" ? null : program.packageMember(at.module, value.valueScope, value.value.callee);
   return by?.source === "util" && by.path.at(-1) === "promisify" && wrapped?.source === "child_process" ? wrapped.path.join(".") : null;
 }
 

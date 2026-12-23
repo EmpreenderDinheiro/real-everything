@@ -42,7 +42,7 @@ export function follow(program: JsProgram, at: Located, hops = 0, budget: Budget
     const resolved = program.resolve(at.module, at.scope, node.name);
     const value = resolved?.binding.value;
     if (!resolved || !value || value === node) return here;
-    let current = follow(program, { module: resolved.module, scope: resolved.binding.scope, node: value }, hops + 1, budget);
+    let current = follow(program, { module: resolved.module, scope: resolved.binding.valueScope, node: value }, hops + 1, budget);
     for (const key of resolved.binding.path) {
       const property = current.node.type === "ObjectExpression" ? objectProperty(current.node, key) : null;
       if (!property) return here;

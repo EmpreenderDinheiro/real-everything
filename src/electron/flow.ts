@@ -216,7 +216,7 @@ function parameterOf(index: Index, at: Located, hops = 0): Parameter | null {
     const plain = shape?.type === "Identifier" || (shape?.type === "AssignmentPattern" && shape.left.type === "Identifier");
     return rest || plain ? { ...binding.parameter, rest, binding } : null;
   }
-  return binding.value && binding.kind !== "function" ? parameterOf(index, { module: at.module, scope: binding.scope, node: binding.value }, hops + 1) : null;
+  return binding.value && binding.kind !== "function" ? parameterOf(index, { module: at.module, scope: binding.valueScope, node: binding.value }, hops + 1) : null;
 }
 
 /** A concatenation or template, cut into its pieces. */

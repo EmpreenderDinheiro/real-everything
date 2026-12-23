@@ -56,7 +56,7 @@ function chain(program: JsProgram, at: Located): { segments: string[]; root: Loc
       const resolved = program.resolve(current.module, current.scope, node.name);
       const value = resolved?.binding.value;
       if (resolved && value && resolved.binding.path.length === 0 && (value.type === "MemberExpression" || value.type === "ChainExpression" || value.type === "Identifier") && value !== node) {
-        current = { module: resolved.module, scope: resolved.binding.scope, node: value };
+        current = { module: resolved.module, scope: resolved.binding.valueScope, node: value };
         continue;
       }
     }
@@ -296,7 +296,7 @@ function globalPath(scope: Scope, node: Node, globals: ReadonlySet<string>, hops
     const binding = scope.lookup(expression.name);
     if (!binding) return globals.has(expression.name) ? [expression.name] : null;
     if (!binding.value || binding.value === expression) return null;
-    const base = globalPath(binding.scope, binding.value, globals, hops + 1);
+    const base = globalPath(binding.valueScope, binding.value, globals, hops + 1);
     return base && [...base, ...binding.path];
   }
   if (expression.type === "LogicalExpression") return globalPath(scope, expression.left, globals, hops + 1);
