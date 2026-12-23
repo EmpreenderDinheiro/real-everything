@@ -107,6 +107,7 @@ test("a value that may have changed is unknown", () => {
   assert.deepEqual(argumentsOf("function g(p) { if (q) p = 'x'; f(p) } try {} catch (e) { e = 'y'; f(e) }"), [null, null]);
   assert.deepEqual(argumentsOf("for (const k in o) f(k)"), [null]);
   assert.deepEqual(argumentsOf("const K={open:'a'}; K.open='b'; f(K.open)"), [null]);
+  for (const alias of ["let A=K||{};", "let A,B;A=B=K;", "let A=q?K:z;", "let A;A=(0,K);"]) assert.deepEqual(argumentsOf(`const K={open:'a'}; ${alias} A.open='b'; f(K.open)`), [null], alias);
   assert.deepEqual(argumentsOf("const K={open:'a',...o}; f(K.open)"), [null]);
   assert.deepEqual(argumentsOf("const K={...o,open:'a'}; f(K.open)"), ["a"]);
   assert.deepEqual(argumentsOf("const K={open:'a',['open']:'b'}; f(K.open)"), ["b"]);
@@ -158,12 +159,12 @@ test("an assigned value is read in the scope where it was assigned", () => {
 
 test("a table that any code writes to is not trusted", () => {
   assert.equal(lastText({ "main.js": 'const K = { open: "a" }; f(K.open)' }), "a");
-  for (const write of ["Object.assign(K, o)", '[K.open] = ["b"]', "for (K.open of l);", '({ x: K.open } = o)', 'const A = K; A.open = "b"', "delete K.open"]) {
+  for (const write of ["Object.assign(K, o)", '[K.open] = ["b"]', "for (K.open of l);", '({ x: K.open } = o)', 'const A = K; A.open = "b"', "delete K.open", 'let A = K; A.open = "b"; A = z']) {
     assert.equal(lastText({ "main.js": `const K = { open: "a" }; ${write}; f(K.open)` }), null, write);
   }
   const table = 'const K = { open: "a" }; export { K }';
   assert.equal(lastText({ "main.js": 'import { K } from "./k.js"; f(K.open)', "k.js": table }), "a");
-  for (const [write, code] of [["import", 'import { K as k } from "./k.js"; k.open = "b"'], ["namespace", 'import * as n from "./k.js"; n.K.open = "b"']] as const) {
+  for (const [write, code] of [["import", 'import { K as k } from "./k.js"; k.open = "b"'], ["namespace", 'import * as n from "./k.js"; n.K.open = "b"'], ["namespace call", 'import * as n from "./k.js"; Object.assign(n.K, o)']] as const) {
     assert.equal(lastText({ "main.js": 'import { K } from "./k.js"; f(K.open)', "k.js": table, "other.js": code }), null, write);
   }
 });

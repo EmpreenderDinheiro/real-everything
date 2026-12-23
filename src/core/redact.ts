@@ -4,7 +4,6 @@
 const SECRET_PATTERNS: readonly RegExp[] = [
   /-----BEGIN [A-Z ]{0,40}PRIVATE KEY(?: BLOCK)?-----[\s\S]*?(?:-----END [A-Z ]{0,40}PRIVATE KEY(?: BLOCK)?-----|$)/g,
   // Each of these consumes the whole run it starts in, so hostile input stays linear.
-  /(?<![A-Za-z0-9])(?:sk|pk|rk)[-_](?:live|test|proj|ant)?[-_]?[A-Za-z0-9_-]{16,}/g,
   /(?<![A-Za-z0-9])gh[pousr]_[A-Za-z0-9]{20,}/g,
   /(?<![A-Za-z0-9])github_pat_\w{20,}/g,
   /(?<![A-Za-z0-9])xox[abeoprs]-[A-Za-z0-9-]{10,}/g,
@@ -14,11 +13,45 @@ const SECRET_PATTERNS: readonly RegExp[] = [
   /(?<![A-Za-z0-9])phc_[A-Za-z0-9]{20,}/g,
   /(?<![A-Za-z0-9])npm_[A-Za-z0-9]{30,}/g,
 ];
-const URL_CREDENTIALS = /:\/\/[^\s/?#"`<>]*@/g;
+/** Key prefixes that are also ordinary words: `sk` is the Slovak locale and starts OpenSSL's stack functions. */
+const PREFIXED_KEY = /(?<![A-Za-z0-9])(?:sk|pk|rk)[-_][A-Za-z0-9_-]{16,}/g;
+/**
+ * With a user name before a colon, the password may hold any character; otherwise `?` and `#` end the host.
+ * A colon with only a port behind it is a host.
+ */
+const URL_CREDENTIALS = /:\/\/(?![^\s/?#"`<>:@]*:\d{1,5}[?#`])(?:[^\s/?#"`<>:@]*:[^\s/"<>]*|[^\s/?#"`<>]*)@/g;
 const SECRET_NAME = "(?:api[_-]?key|access[_-]?key|secret|token|passw(?:or)?d|passwd|authorization|credentials?)";
-const SECRET_ASSIGNMENT = new RegExp(`(${SECRET_NAME}["']?\\s{0,8}[:=]\\s{0,8}["']?(?:(?:bearer|basic)\\s{1,8})?)(?!\\s|\\[redacted\\])[^\\s"'&,;]{8,}`, "gi");
+/** Groups: name and separator, opening quote, scheme, value. */
+const SECRET_ASSIGNMENT = new RegExp(`(${SECRET_NAME}["']?\\s{0,8}[:=]\\s{0,8})(["'\`]?)((?:(?:bearer|basic)\\s{1,8})?)(?!\\s|\\[redacted\\])([^\\s"'&,;]{8,})`, "gi");
 
 export const REDACTED = "[redacted]";
+
+/**
+ * Random keys hold several digits, or switch between cases inside one part. Names made of words do neither, and
+ * OpenSSL's `sk_X509_NAME_free` keeps each part in one case.
+ */
+function isPrefixedKey(text: string): boolean {
+  if (/^..[-_](?:live|test|proj|ant)[-_]/.test(text) || (text.match(/\d/g)?.length ?? 0) >= 5) return true;
+  return text.split(/[-_]/).some((part) => (part.length >= 5 && /[a-z]/.test(part) && /[A-Z]/.test(part)) || (part.length >= 12 && /\d/.test(part) && /[A-Za-z]/.test(part)));
+}
+
+/** `token:refresh-all` names something; a secret written that way has digits mixed into its letters. */
+function looksRandom(value: string): boolean {
+  if ((value.match(/\d/g)?.length ?? 0) >= 4 && /[A-Za-z]/.test(value)) return true;
+  return value.split(/[-_.:/]/).some((part) => part.length >= 8 && /[A-Za-z]/.test(part) && /\d\D*\d/.test(part));
+}
+
+function redactAssignment(match: string, name: string, quote: string, scheme: string, value: string): string {
+  // The settings of fetch() are the one well-known value that is not a secret.
+  if (/^credentials/i.test(name) && value === "same-origin") return match;
+  if (quote === "" && scheme === "") {
+    // Code that computes the value.
+    if (/^[A-Za-z_$.]{1,80}\(/.test(value)) return match;
+    // A colon with no space or quote is also how names are built, so there the value must look like a secret.
+    if (/[A-Za-z_-]:$/.test(name) && !looksRandom(value)) return match;
+  }
+  return `${name}${quote}${scheme}${REDACTED}`;
+}
 
 /** Tokens of two or three dotted parts. Found by hand, because a pattern for them backtracks over long runs. */
 function redactJwt(run: string): string {
@@ -40,7 +73,8 @@ function redactJwt(run: string): string {
 export function redact(text: string): string {
   let result = text.includes("eyJ") ? text.replace(/[\w.-]+/g, (run) => (run.includes("eyJ") ? redactJwt(run) : run)) : text;
   for (const pattern of SECRET_PATTERNS) result = result.replace(pattern, REDACTED);
-  return result.replace(URL_CREDENTIALS, `://${REDACTED}@`).replace(SECRET_ASSIGNMENT, `$1${REDACTED}`);
+  result = result.replace(PREFIXED_KEY, (key) => (isPrefixedKey(key) ? REDACTED : key));
+  return result.replace(URL_CREDENTIALS, `://${REDACTED}@`).replace(SECRET_ASSIGNMENT, redactAssignment);
 }
 
 /** Bare keys have no recognisable prefix; long unbroken high-entropy runs are treated as secrets. */
