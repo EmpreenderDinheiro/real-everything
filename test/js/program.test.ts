@@ -107,6 +107,7 @@ test("a value that may have changed is unknown", () => {
   assert.deepEqual(argumentsOf("function g(p) { if (q) p = 'x'; f(p) } try {} catch (e) { e = 'y'; f(e) }"), [null, null]);
   assert.deepEqual(argumentsOf("for (const k in o) f(k)"), [null]);
   assert.deepEqual(argumentsOf("const K={open:'a'}; K.open='b'; f(K.open)"), [null]);
+  for (const alias of ["let A=K||{};", "let A,B;A=B=K;", "let A=q?K:z;", "let A;A=(0,K);"]) assert.deepEqual(argumentsOf(`const K={open:'a'}; ${alias} A.open='b'; f(K.open)`), [null], alias);
   assert.deepEqual(argumentsOf("const K={open:'a',...o}; f(K.open)"), [null]);
   assert.deepEqual(argumentsOf("const K={...o,open:'a'}; f(K.open)"), ["a"]);
   assert.deepEqual(argumentsOf("const K={open:'a',['open']:'b'}; f(K.open)"), ["b"]);
