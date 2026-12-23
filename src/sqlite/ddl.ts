@@ -6,8 +6,10 @@ export interface Column {
 }
 
 export type Statement =
-  | { kind: "create-table"; table: string; columns: Column[] }
-  | { kind: "virtual-table"; table: string; module: string; columns: Column[] }
+  /** `incomplete`: part of the column list is computed, so columns may be missing. */
+  | { kind: "create-table"; table: string; columns: Column[]; incomplete?: true }
+  | { kind: "virtual-table"; table: string; module: string; columns: Column[]; incomplete?: true }
+  | { kind: "drop-table"; table: string }
   | { kind: "create-index"; index: string; table: string; columns: string[]; unique: boolean }
   | { kind: "alter-table"; table: string; change: "add-column" | "drop-column" | "rename-column" | "rename-table"; column: Column | null; to: string | null }
   | { kind: "user-version"; version: number };
@@ -97,9 +99,11 @@ function column(tokens: readonly Token[]): Column | null {
   const [first, ...rest] = tokens;
   if (!first || first.type === "punctuation" || first.type === "gap" || rest[0]?.type === "gap") return null;
   if (first.type === "word" && TABLE_CONSTRAINT.test(first.text)) return null;
-  let type = "";
+  // SQLite allows the type itself to be quoted.
+  const quoted = rest[0]?.type === "name" || rest[0]?.type === "string" ? rest[0].text : null;
+  let type = quoted ?? "";
   let depth = 0;
-  for (const token of rest) {
+  for (const token of quoted === null ? rest : rest.slice(1)) {
     if (depth === 0 && (token.type === "string" || token.type === "name" || (token.type === "word" && CONSTRAINT.test(token.text)))) break;
     if (token.text === "(") depth += 1;
     else if (token.text === ")") depth -= 1;
@@ -125,7 +129,7 @@ function create(cursor: Cursor): Statement | null {
     if (!cursor.word("on")) return null;
     const table = cursor.name();
     if (table === null) return null;
-    const columns = cursor.list().map((part) => (part[0]?.type === "punctuation" || part[1]?.text === "(" ? "(expression)" : (part[0] as Token).text));
+    const columns = cursor.list().map(indexedColumn);
     return { kind: "create-index", index: name, table, columns, unique };
   }
   if (virtual) {
@@ -133,15 +137,38 @@ function create(cursor: Cursor): Statement | null {
     const module = cursor.name();
     if (module === null) return null;
     // Arguments with `=` configure the module; the others are columns.
-    const columns = cursor
-      .list()
+    const parts = cursor.list();
+    const columns = parts
       .filter((part) => !part.some((token) => token.text === "=") && /^(?:fts\d|rtree|rtree_i32)$/i.test(module))
-      .map((part) => ({ name: (part[0] as Token).text, type: "" }));
-    return { kind: "virtual-table", table: name, module, columns };
+      // rtree marks an auxiliary column with `+`.
+      .map((part) => (part[0]?.text === "+" ? part[1] : part[0]))
+      .filter((token): token is Token => token !== undefined && token.type !== "gap")
+      .map((token) => ({ name: token.text, type: "" }));
+    return { kind: "virtual-table", table: name, module, columns, ...computed(parts) };
   }
-  // Prose such as "could not create table users" has neither a column list nor AS.
-  if (cursor.peek()?.text !== "(" && !cursor.word("as")) return null;
-  return { kind: "create-table", table: name, columns: cursor.list().map(column).filter((item): item is Column => item !== null) };
+  if (cursor.peek()?.text !== "(") {
+    // "Create table users as needed" is prose; AS must be followed by a query.
+    return cursor.word("as") && cursor.word("select", "with", "values") ? { kind: "create-table", table: name, columns: [] } : null;
+  }
+  const parts = cursor.list();
+  return { kind: "create-table", table: name, columns: parts.map(column).filter((item): item is Column => item !== null), ...computed(parts) };
+}
+
+const computed = (parts: readonly Token[][]): { incomplete?: true } => (parts.some((part) => part.some((token) => token.type === "gap")) ? { incomplete: true } : {});
+
+/** A plain column, possibly with COLLATE and a direction; anything else is an expression. */
+function indexedColumn(part: readonly Token[]): string {
+  const [first, ...rest] = part;
+  if (rest[0]?.type === "word" && rest[0].text.toLowerCase() === "collate") rest.splice(0, 2);
+  if (rest[0]?.type === "word" && /^(?:asc|desc)$/i.test(rest[0].text)) rest.shift();
+  return first && first.type !== "punctuation" && first.type !== "gap" && rest.length === 0 ? first.text : "(expression)";
+}
+
+function drop(cursor: Cursor): Statement | null {
+  if (!cursor.word("table")) return null;
+  if (cursor.word("if")) cursor.word("exists");
+  const table = cursor.name();
+  return table === null || (cursor.peek() !== undefined && cursor.peek()?.text !== ";") ? null : { kind: "drop-table", table };
 }
 
 function alter(cursor: Cursor): Statement | null {
@@ -191,12 +218,14 @@ export function readDdl(sql: string): Statement[] {
   const result: Statement[] = [];
   for (let index = 0; index < tokens.length; index += 1) {
     const token = tokens[index] as Token;
-    if (token.type !== "word") continue;
+    // A statement starts the text or follows a semicolon; elsewhere these are words in a sentence.
+    if (token.type !== "word" || (index > 0 && tokens[index - 1]?.text !== ";")) continue;
     const word = token.text.toLowerCase();
     const cursor = new Cursor(tokens, index + 1);
     let statement: Statement | null = null;
     if (word === "create") statement = create(cursor);
     else if (word === "alter") statement = alter(cursor);
+    else if (word === "drop") statement = drop(cursor);
     else if (word === "pragma" && cursor.name()?.toLowerCase() === "user_version" && cursor.punctuation("=")) {
       const version = Number(cursor.peek()?.text);
       if (Number.isInteger(version)) statement = { kind: "user-version", version };

@@ -25,7 +25,7 @@ const CSS = `
 @container side (min-width: 20rem) { a { line-height: 20px } }
 `;
 
-test("measures themes, resolved properties and the scale", async (t) => {
+test("measures themes and resolved properties", async (t) => {
   const { data } = await tokens(t, { "app.css": CSS, "index.html": "<html>\n<style>\n:root{--page:#fff}\n</style></html>", "node_modules/x/x.css": "a{color:lime}" });
   const property = (scope: string, name: string) => data.customProperties.find((p: any) => p.scope === scope && p.name === name);
   assert.equal(property(":root", "--accent").value, "#3366FF");
@@ -51,9 +51,6 @@ test("measures themes, resolved properties and the scale", async (t) => {
   assert.deepEqual(data.motion.keyframes.map((k: any) => k.name), ["spin"]);
   assert.deepEqual(data.breakpoints.map((b: any) => b.px).sort(), [640, 900]);
   assert.equal(data.containerQueries.length, 1);
-  assert.equal(data.scale.radii.values[0].value, "8px");
-  const sheet = data.files.find((f: any) => f.path === "app.css");
-  assert.deepEqual([sheet.twInternals, sheet.cssModuleClasses], [1, 1]);
   assert.ok(!JSON.stringify(data).includes("secret sentence"));
 });
 
@@ -90,4 +87,49 @@ test("value readers", () => {
   assert.equal(colorFromWord("constructor", true), null);
   assert.equal(colorFromFunction("rgba", "255, 0, 0, 0.5"), "#ff000080");
   assert.deepEqual(styleBlocks("<p></p>\n<style media=x>a{}</style><style>b{}"), [{ css: "a{}", line: 2 }, { css: "b{}", line: 2 }]);
+});
+
+test("var() sees its own rule, then its theme, then :root, and guesses nothing else", async (t) => {
+  const { data, limitations } = await tokens(t, {
+    "a.css": `
+      .a { --s: 4px; padding: var(--s) } .b { --s: 8px; padding: var(--s) }
+      .c { --only: 3px } .d { margin: var(--only) }
+      :root, .light { --gap: 10px } :root, [data-theme=light] { --rad: 6px }
+      @media (prefers-reduced-motion: reduce) { :root { --gap: 1px } }
+      @media (max-width: 600px) { :root { --gap: 2px } .m { row-gap: var(--gap) } }
+      @media print { :root { --rad: 1px } }
+      html:not(.dark) { --z: 1 } .dark { --z: 2 }
+      .e { gap: var(--gap); border-radius: var(--rad); z-index: var(--z) }
+      @media (prefers-color-scheme: dark) { :root { --lh: 30px } .f { line-height: var(--lh) } }
+      :root { --lh: 20px }
+    `,
+  });
+  const uses = (rows: any[]) => Object.fromEntries(rows.map((row) => [row.value, row.count]));
+  assert.deepEqual(uses(data.spacing), { "4px": 1, "8px": 1, "2px": 1, "10px": 1 });
+  assert.deepEqual(uses(data.radii), { "6px": 1 });
+  assert.deepEqual(uses(data.zIndex), { "1": 1 });
+  assert.deepEqual(uses(data.typography.lineHeights), { "30px": 1 });
+  assert.ok(limitations.some((line) => line.startsWith("1 declarations use a var()")));
+  assert.ok(data.customProperties.some((p: any) => p.scope === ":root @media (max-width: 600px)" && p.value === "2px"));
+});
+
+test("only values the page uses are measured", async (t) => {
+  const { data } = await tokens(t, {
+    "a.css": `
+      .a { color: color-mix(in srgb, red 50%, blue); background: hsl(0.5turn 100% 50%) }
+      .b { width: 1px; margin: calc(1.2.3px * 2) }
+      @font-face { font-family: "Demo Face"; font-weight: 900; font-size: 99px }
+      @property --p { syntax: "<length>"; initial-value: 7px; inherits: false }
+      .c { --tw-duration: 300ms; transition-duration: 300ms } .d { --tw-duration: 70ms }
+      .e { --tw-shadow: 0 1px 2px #000; box-shadow: var(--tw-shadow) }
+      @media (400px <= width <= 900px) { a { z-index: 1 } }
+    `,
+  });
+  assert.deepEqual(data.colors.map((c: any) => c.value).sort(), ["#000000", "#00ffff"]);
+  assert.ok(!JSON.stringify(data).includes("NaN"));
+  assert.deepEqual(values(data.typography.families), []);
+  assert.deepEqual(values(data.typography.sizes), []);
+  assert.deepEqual(data.motion.durations.map((d: any) => [d.value, d.count]).sort(), [["300ms", 1], ["70ms", 1]]);
+  assert.deepEqual(data.shadows.map((r: any) => r.count), [1]);
+  assert.deepEqual(data.breakpoints.map((b: any) => [b.query, b.px]).sort(), [["width <= 900px", 900], ["width >= 400px", 400]]);
 });

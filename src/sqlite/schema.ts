@@ -6,8 +6,30 @@ import { defineOperation } from "../core/operation.ts";
 import { printable } from "../core/printable.ts";
 import { type Policy, resolveReadable } from "../core/policy.ts";
 import { RevError, errorMessage } from "../core/types.ts";
+import { readDdl } from "./ddl.ts";
 
 const HEADER = Buffer.from("SQLite format 3\0", "latin1");
+
+/** immutable=1 already refuses writes; readOnly says so again should the URI ever change. */
+export const OPEN_OPTIONS = Object.freeze({ readOnly: true });
+
+/** The tables a virtual table module keeps its data in, by the suffix it adds. */
+const SHADOW_SUFFIXES = new Map([
+  ["fts3", ["content", "segments", "segdir", "docsize", "stat"]],
+  ["fts4", ["content", "segments", "segdir", "docsize", "stat"]],
+  ["fts5", ["data", "idx", "content", "docsize", "config"]],
+  ["rtree", ["node", "rowid", "parent"]],
+  ["rtree_i32", ["node", "rowid", "parent"]],
+  ["geopoly", ["node", "rowid", "parent"]],
+]);
+
+/** SQLite refuses a host in a URI, so a UNC path is written into the path part instead. */
+export function databaseUrl(file: URL): URL {
+  const url = file.host === "" ? new URL(file) : new URL(`file:////${file.host}${file.pathname}`);
+  // immutable=1: no locks, journal, -wal or -shm files are made.
+  url.search = "?immutable=1";
+  return url;
+}
 
 /** A name from the file as it may be reported. */
 const name = (value: unknown): string => printable(String(value), 120) ?? "[redacted]";
@@ -35,7 +57,16 @@ function readSchema(database: DatabaseSync, limitations: string[]) {
   const pragma = (which: "user_version" | "application_id" | "page_size"): number => Number(all(`PRAGMA ${which}`)[0]?.[which] ?? 0);
   // Only these columns: the schema table also holds SQL text, which is read for virtual tables alone.
   const entries = all("SELECT type, name, tbl_name FROM sqlite_schema ORDER BY type, name");
-  const kinds = new Map(all("SELECT name, type FROM pragma_table_list WHERE schema = 'main'").map((row) => [String(row["name"]), String(row["type"])]));
+  // Not pragma_table_list: it compiles every view, and nested views take exponential time.
+  const modules = new Map<string, string | null>();
+  const shadows = new Set<string>();
+  for (const row of all("SELECT name, sql FROM sqlite_schema WHERE type = 'table' AND sql LIKE 'CREATE VIRTUAL TABLE%'")) {
+    const table = String(row["name"]);
+    const statement = readDdl(String(row["sql"]))[0];
+    const module = statement?.kind === "virtual-table" ? statement.module.toLowerCase() : null;
+    modules.set(table, module);
+    for (const suffix of SHADOW_SUFFIXES.get(module ?? "") ?? []) shadows.add(`${table}_${suffix}`);
+  }
 
   const rows = (table: string, what: string, sql: string): Record<string, unknown>[] => {
     try {
@@ -50,18 +81,12 @@ function readSchema(database: DatabaseSync, limitations: string[]) {
     .filter((entry) => entry["type"] === "table" && !String(entry["name"]).startsWith("sqlite_"))
     .map((entry) => {
       const table = String(entry["name"]);
-      const listed = kinds.get(table);
-      const kind = listed === "virtual" || listed === "shadow" ? listed : "table";
-      let module: string | null = null;
-      if (kind === "virtual") {
-        const sql = String(rows(table, "module", "SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = ?")[0]?.["sql"] ?? "");
-        const found = /\bUSING\s+["'`[]?(\w+)/i.exec(sql)?.[1];
-        module = found === undefined ? null : name(found);
-      }
+      const kind = modules.has(table) ? "virtual" : shadows.has(table) ? "shadow" : "table";
+      const module = modules.get(table) ?? null;
       return {
         name: name(table),
         kind,
-        ...(module === null ? {} : { module }),
+        ...(module === null ? {} : { module: name(module) }),
         columns: rows(table, "columns", "SELECT name, type, \"notnull\", pk, hidden, dflt_value IS NOT NULL AS has_default FROM pragma_table_xinfo(?)").map((column) => ({
           name: name(column["name"]),
           type: name(column["type"]),
@@ -106,9 +131,7 @@ export const sqliteSchema = defineOperation({
   positional: ["target"],
   run: async (input, { policy }) => {
     const { file, bytes, walPresent } = await checkHeader(policy, input.target);
-    // immutable=1: no locks, journal, -wal or -shm files are made.
-    const location = pathToFileURL(file);
-    location.search = "?immutable=1";
+    const location = databaseUrl(pathToFileURL(file));
     const limitations = [
       walPresent
         ? "A write-ahead log is present and was not read: schema changes not yet checkpointed into the database are missing."
@@ -116,7 +139,7 @@ export const sqliteSchema = defineOperation({
     ];
     let database: DatabaseSync | null = null;
     try {
-      database = new DatabaseSync(location, { readOnly: true });
+      database = new DatabaseSync(location, OPEN_OPTIONS);
       return { data: { file: { path: file, bytes }, ...readSchema(database, limitations) }, limitations };
     } catch (error) {
       if (error instanceof RevError) throw error;

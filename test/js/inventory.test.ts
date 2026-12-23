@@ -68,7 +68,7 @@ test("routes, endpoints and classified strings", async (t) => {
   `;
   const { data } = await inventory(t, { "app.js": code });
   assert.deepEqual(data.routes.map((r: any) => [r.path, r.parent, r.confidence]).sort(), [
-    ["/about", null, "inferred"],
+    ["/about", null, "confirmed"],
     ["/notes", null, "confirmed"],
     ["/settings", null, "confirmed"],
     ["/tags/$tag", null, "confirmed"],
@@ -147,4 +147,68 @@ test("path and banner readers", () => {
   const position = lineIndex(code);
   assert.deepEqual(pathMarkers(code, (offset) => position(offset).line, 4), []);
   assert.deepEqual(licenseBanners("/*! note to self */ /** @preserve Copyright */"), []);
+});
+
+test("routes need something to show or a router around them", async (t) => {
+  const { data } = await inventory(t, {
+    "a.js": `
+      const a = [{ path: "/plain" }, { path: "/loads", loader: l }, { path: "/lazy", lazy: l }, { path: "/shown", Component: C }];
+      useRoutes([{ path: "/routed" }]);
+      set("id", { path: "/cookie", maxAge: 1 }); patch([{ op: "replace", path: "/patched", value: 1 }]);
+      const tree = [{ path: "/src", children: [{ path: "/src/a", type: "file" }] }, { path: "/d", isDirectory: true }];
+      const files = [{ path: "/usr/local/demo" }, { path: "/img/a.png" }];
+      jsx(Route, { path: "/bare" });
+    `,
+  });
+  assert.deepEqual(data.routes.map((r: any) => [r.path, r.confidence]).sort(), [
+    ["/bare", "inferred"], ["/lazy", "confirmed"], ["/loads", "inferred"], ["/plain", "inferred"], ["/routed", "confirmed"], ["/shown", "confirmed"],
+  ]);
+});
+
+test("shortcut modifiers follow && and stop at ||", async (t) => {
+  const { data } = await inventory(t, {
+    "a.js": `
+      if (e.key === "a" && !e.shiftKey) {}
+      if ((e.metaKey || e.ctrlKey) && !e.altKey && e.key === "b") {}
+      if (e.shiftKey && x || e.key === "c") {}
+      if ((e.altKey && x) && e.key === "d") {}
+      if (e.ctrlKey && (e.key === "f" || other)) {}
+    `,
+  });
+  const found = Object.fromEntries(data.strings.shortcuts.map((r: any) => [r.key, [r.modifiers, r.excluded ?? []]]));
+  assert.deepEqual(found, {
+    a: [[], ["shift"]],
+    b: [["ctrl", "meta"], ["alt"]],
+    c: [[], []],
+    d: [["alt"], []],
+    f: [[], []],
+  });
+});
+
+test("endpoints say where they were seen; namespaces, standard storage calls and credentials are left out", async (t) => {
+  const { data } = await inventory(t, {
+    "a.js": `
+      fetch("https://api.demo.test/a"); const doc = "https://docs.demo.test/b"; const ns = "http://www.w3.org/2000/svg";
+      fetch("https://someone:pw@errors.demo.test/1");
+      localStorage.draftNote; localStorage.customMethod(); localStorage.length;
+      const long = "${"x/".repeat(1)}"; const u = "https://api.demo.test/reset/k3j4h5g6k3j4h5g6k3j4/x/aB3dE5fG7hJ9kL";
+      localStorage.setItem("aB3dE5fG7hJ9kL", 1); track("zQ8wE2rT6yU4iO"); localStorage.setItem("s3UploadCacheSettings", 1);
+    `,
+    "b.js": `const u = ${Array.from({ length: 60 }, (_, i) => `"p${i}/"`).join("+")}; fetch("https://long.demo.test/" + ${Array.from({ length: 60 }, () => '"s/"').join("+")});`,
+  });
+  const seen = Object.fromEntries(data.endpoints.map((e: any) => [`${e.host}${e.path}`, e.seen]));
+  assert.equal(seen["api.demo.test/a"], "call");
+  assert.equal(seen["docs.demo.test/b"], "literal");
+  assert.ok(!Object.keys(seen).some((key) => key.startsWith("www.w3.org")));
+  assert.ok("api.demo.test/reset/{…}/x/{redacted}" in seen, Object.keys(seen).join(" "));
+  assert.equal(seen[`long.demo.test/${"s/".repeat(60)}`], "call");
+  assert.deepEqual(values(data.strings.storageKeys, "key"), ["draftNote", "s3UploadCacheSettings"]);
+  const out = JSON.stringify(data);
+  assert.ok(!out.includes("someone:pw") && !out.includes("aB3dE5") && !out.includes("zQ8wE2"));
+  assert.equal(seen["errors.demo.test/1"], "call");
+  assert.equal(data.suppressed.count, 3);
+});
+
+test("words before a version number are not packages", () => {
+  assert.deepEqual(licenseBanners("/*! Version 1.2.3 */ /*! Copyright 2.0.1 */ /*! build 1.0.0 */"), []);
 });

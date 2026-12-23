@@ -65,6 +65,8 @@ export interface Banner {
 }
 
 const BANNER = /(?:\/\*!|@license|@preserve)[\s*]*(?:@license[\s*]+|@preserve[\s*]+)?((?:@[\w.-]+\/)?[A-Za-z][\w.-]*)(?:[\s*]+(?:-[\s*]+)?v?(\d+\.\d+\.\d+(?:-[\w.]+)?))?/y;
+/** Words that precede a number in a comment without naming a package. */
+const NOT_NAMES = /^(?:v|version|ver|release|build|built|copyright|license|licence|revision|rev|updated|since|date|compiled|generated)$/;
 const BUILD_FILE = /^[\s\S]{0,40}?\n[ \t]*\*[ \t]*([a-z][a-z0-9-]*)(?:-[a-z]+)*?\.(?:production|development|profiling)\b/;
 
 /** License comments that name a package. A name without a version is kept only in the React build style. */
@@ -85,7 +87,7 @@ export function licenseBanners(code: string): Banner[] {
     const version = match[2] ?? null;
     const built = word === "react" ? BUILD_FILE.exec(window.slice(match[0].length))?.[1] : undefined;
     const name = built ?? word;
-    if (!isPackageName(name) || (version === null && built === undefined)) continue;
+    if (!isPackageName(name) || NOT_NAMES.test(name) || (version === null && built === undefined)) continue;
     covered = start + match[0].length;
     result.push({ name, version, offset: start });
   }
