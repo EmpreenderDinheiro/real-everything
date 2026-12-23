@@ -45,8 +45,7 @@ async function openAsarSource(file: string, installRoot: string | null): Promise
   const read = async (name: string): Promise<Buffer> => {
     const entry = byPath.get(name);
     if (!entry) throw new RevError("not_found", `No such file in the archive: ${name}`);
-    if (entry.size > MAX_FILE_BYTES) throw new RevError("too_large", `${name} is larger than ${MAX_FILE_BYTES} bytes.`);
-    return archive.read(entry);
+    return archive.read(entry, MAX_FILE_BYTES);
   };
   return {
     kind: "asar",
