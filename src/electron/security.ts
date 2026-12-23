@@ -1,6 +1,6 @@
 /**
  * Window preferences that weaken the sandbox. A finding is confirmed only when the value is written in the
- * window's constructor call, or in a constant used nowhere else; anything else is inferred, and says why.
+ * window's constructor call, or in a constant used only for such calls; anything else is inferred, and says why.
  */
 import type { Evidence } from "../core/types.ts";
 import type { JsProgram } from "../js/program.ts";
@@ -70,7 +70,9 @@ function traced(program: JsProgram, writes: Writes, at: Located) {
   const found = follow(program, at, 0, undefined, follower);
   const conditions = trail.flatMap(({ binding }) => writes.conditional.get(binding) ?? []);
   const changed = trail.some(({ binding, base }) => base && (binding.mutated || writes.passed.has(binding)));
-  return { found, trail, conditions, doubts: changed ? ["the object it comes from may be written to"] : [] };
+  const doubts = changed ? ["the object it comes from may be written to"] : [];
+  if (trail.some(({ binding }) => binding.kind === "let" || binding.kind === "var")) doubts.push("it comes from a variable that can be reassigned");
+  return { found, trail, conditions, doubts };
 }
 
 function candidateOf(program: JsProgram, writes: Writes, at: Located, conditions: string[], doubts: string[]): Candidate {
@@ -150,9 +152,36 @@ function apply(program: JsProgram, writes: Writes, reading: Reading, later: read
   }
 }
 
+/** The keys a spread value may set, "*" when that cannot be told. */
+function mayBeSet(scope: Scope, node: Node, depth: number): Set<string> | "*" {
+  const written = unwrap(node);
+  if (depth > MAX_DEPTH) return "*";
+  const union = (parts: (Set<string> | "*")[]): Set<string> | "*" => (parts.includes("*") ? "*" : new Set(parts.flatMap((part) => [...part])));
+  if (written.type === "ObjectExpression") {
+    return union(written.properties.map((item) => {
+      if (item.type === "SpreadElement") return mayBeSet(scope, item.argument, depth + 1);
+      const key = keyOf(item);
+      return key === null ? "*" : new Set([key]);
+    }));
+  }
+  if (written.type === "ConditionalExpression") return union([mayBeSet(scope, written.consequent, depth + 1), mayBeSet(scope, written.alternate, depth + 1)]);
+  if (written.type === "LogicalExpression" && written.operator === "&&") return mayBeSet(scope, written.right, depth + 1);
+  if (written.type === "Literal" || (written.type === "Identifier" && written.name === "undefined")) return new Set();
+  if (written.type === "Identifier") {
+    const binding = scope.lookup(written.name);
+    if (binding?.kind === "const" && binding.value && binding.path.length === 0) return mayBeSet(binding.valueScope, binding.value, depth + 1);
+  }
+  return "*";
+}
+
+function keyOf(property: Node): string | null {
+  if (property.type !== "Property" || property.computed) return null;
+  return property.key.type === "Identifier" ? property.key.name : property.key.type === "Literal" ? String(property.key.value) : null;
+}
+
 /**
- * The values written in a window's constructor call, or in a constant whose only use leads there: the ones
- * nothing can change on the way.
+ * The values written in a window's constructor call, or in a constant used only on the way to one: the ones
+ * nothing can change. A value that a later property or spread may replace is not among them.
  */
 function writtenInPlace(program: JsProgram): Set<Node> {
   const uses = new Map<Binding, number>();
@@ -173,23 +202,44 @@ function writtenInPlace(program: JsProgram): Set<Node> {
     });
   }
   const found = new Set<Node>();
-  const mark = (scope: Scope, node: Node, depth: number): void => {
+  /** For each constant, the uses seen on the way to a window so far, and the keys replaced after any of them. */
+  const reached = new Map<Binding, { from: Set<Node>; replaced: Set<string> }>();
+  const mark = (scope: Scope, node: Node, replaced: ReadonlySet<string>, depth: number): void => {
     if (depth > MAX_DEPTH * 2) return;
     found.add(node);
     const written = unwrap(node);
+    const next = (child: Node, within: ReadonlySet<string> = replaced) => mark(scope, child, within, depth + 1);
     if (written.type === "ObjectExpression") {
-      for (const item of written.properties) mark(scope, (item.type === "SpreadElement" ? item.argument : item.value) as Node, depth + 1);
+      // From last to first, so each value knows what comes after it.
+      const later = new Set(replaced);
+      for (const item of [...written.properties].reverse()) {
+        if (item.type === "SpreadElement") {
+          next(item.argument, later);
+          const set = mayBeSet(scope, item.argument, 0);
+          for (const key of set === "*" ? ["*"] : set) later.add(key);
+        } else {
+          const key = keyOf(item);
+          if (!later.has("*") && !(key !== null && later.has(key))) next(item.value as Node, new Set());
+          if (key !== null) later.add(key);
+        }
+      }
     } else if (written.type === "ConditionalExpression") {
-      mark(scope, written.consequent, depth + 1);
-      mark(scope, written.alternate, depth + 1);
+      next(written.consequent);
+      next(written.alternate);
     } else if (written.type === "LogicalExpression") {
-      mark(scope, written.right, depth + 1);
+      next(written.right);
     } else if (written.type === "Identifier") {
       const binding = scope.lookup(written.name);
-      if (binding?.kind === "const" && binding.value && binding.path.length === 0 && uses.get(binding) === 1) mark(binding.valueScope, binding.value, depth + 1);
+      if (binding?.kind !== "const" || !binding.value || binding.path.length > 0) return;
+      let seen = reached.get(binding);
+      if (!seen) reached.set(binding, (seen = { from: new Set(), replaced: new Set() }));
+      if (seen.from.has(written)) return;
+      seen.from.add(written);
+      for (const key of replaced) seen.replaced.add(key);
+      if (seen.from.size === uses.get(binding)) mark(binding.valueScope, binding.value, seen.replaced, depth + 1);
     }
   };
-  for (const window of windows) mark(window.scope, window.node, 0);
+  for (const window of windows) mark(window.scope, window.node, new Set(), 0);
   return found;
 }
 

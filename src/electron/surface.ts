@@ -310,14 +310,19 @@ function branchOf(node: Node, ancestors: readonly Node[]): Node | null {
   return null;
 }
 
-/** The instances a call may be made on: the last one that certainly exists there, and any made after it on some path. */
+/**
+ * The instances a call may be made on. Those made by other functions are ruled out only when the calling
+ * function, not the top of a module, has certainly made one of its own by then.
+ */
 function possible(held: readonly Instance[], use: Node, owner: Node | null): readonly Instance[] {
-  const near = held.filter((instance) => instance.owner === owner);
-  if (held.length < 2 || near.length === 0) return held;
+  if (held.length < 2) return held;
+  const near: Instance[] = [];
+  const elsewhere: Instance[] = [];
+  for (const instance of held) (instance.owner === owner ? near : elsewhere).push(instance);
   const before = near.filter((instance) => instance.node.start < use.start);
-  if (before.length === 0) return near;
   const certain = before.findLastIndex(({ branch }) => !branch || (branch.start <= use.start && use.end <= branch.end));
-  return before.slice(Math.max(certain, 0));
+  const local = before.length === 0 ? near : before.slice(Math.max(certain, 0));
+  return certain >= 0 && owner !== null ? local : [...local, ...elsewhere];
 }
 
 /** Calls made on whatever a `new` expression was stored in, keyed by the `new` node. */

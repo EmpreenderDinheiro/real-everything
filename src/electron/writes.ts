@@ -5,7 +5,7 @@
 import { type JsProgram, propertyName } from "../js/program.ts";
 import { type Node, childrenOf } from "../js/parse.ts";
 import { type Binding, isFunctionNode, walk } from "../js/scope.ts";
-import { COMPUTED, type Located, conditionOf } from "./values.ts";
+import { COMPUTED, type Located, conditionOf, follow } from "./values.ts";
 
 export interface Write {
   /** Property names from the variable down; null where the name is computed or anything may be written. */
@@ -55,7 +55,8 @@ function isLazyHelper(program: JsProgram, at: Located, call: Node): boolean {
       if (callee.type === "MemberExpression") callee = callee.object as Node;
       if (callee.type === "Identifier" && callee.name === given.name) return true;
     }
-    pending.push(...childrenOf(current));
+    // A call from inside another function, as a debounce makes, happens at some other time.
+    pending.push(...childrenOf(current).filter((child) => !isFunctionNode(child)));
   }
   return false;
 }
@@ -122,15 +123,28 @@ export function indexWrites(program: JsProgram): Writes {
         }
         return [...seen];
       };
+      const passRoot = (member: Node): void => {
+        let root = member;
+        for (let hops = 0; hops < 16 && root.type === "MemberExpression"; hops += 1) root = root.object as Node;
+        if (root.type === "Identifier") pass(root, false);
+      };
       const pass = (argument: Node, nested: boolean): void => {
         if (argument.type === "Identifier") for (const binding of heldBy(argument.name)) writes.passed.add(binding);
-        else if (argument.type === "MemberExpression" && argument.object.type === "Identifier" && propertyName(argument) === "webPreferences") pass(argument.object as Node, false);
+        else if (argument.type === "MemberExpression") {
+          // `harden(c.win)` can change what c holds, unless what is passed is plainly not an object.
+          const { type } = follow(program, { module, scope, node: argument }).node;
+          if (type !== "Literal" && type !== "TemplateLiteral" && type !== "UnaryExpression") passRoot(argument);
+        }
         else if (nested && argument.type === "ObjectExpression") for (const item of argument.properties) item.type === "Property" && pass(item.value as Node, false);
         else if (nested && argument.type === "ArrayExpression") for (const item of argument.elements) item && pass(item as Node, false);
       };
       if (node.type === "CallExpression" || node.type === "NewExpression") {
         const builtin = node.callee.type === "MemberExpression" && node.callee.object.type === "Identifier" && node.callee.object.name === "Object";
-        if (!builtin && node.arguments.length > 0 && !WINDOWS.test(program.electronMember(module, scope, node.callee as Node) ?? "")) {
+        // Logging reads its arguments and changes none of them.
+        const logging = node.callee.type === "MemberExpression" && node.callee.object.type === "Identifier" && node.callee.object.name === "console" && !scope.lookup("console");
+        // A method may change the object it is called on.
+        if (!builtin && !logging && node.callee.type === "MemberExpression") passRoot(node.callee as Node);
+        if (!builtin && !logging && node.arguments.length > 0 && !WINDOWS.test(program.electronMember(module, scope, node.callee as Node) ?? "")) {
           for (const argument of node.arguments.slice(0, 10)) pass(argument as Node, true);
         }
       }
