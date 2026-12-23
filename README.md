@@ -41,7 +41,7 @@ A target is an `.asar` archive, an installed Electron application or a folder of
 | `rev design tokens <target>` | Colours, sizes, fonts, shadows and timings measured in style sheets |
 | `rev sqlite schema <target>` | Tables, columns and indexes of a database; never its rows |
 | `rev sqlite sources <target>` | Tables that the application's code creates |
-| `rev app snapshot <target>` | The JavaScript, Electron, design and database analyses of one version, with a hash of every file, to compare later. Takes a minute or two on a large application |
+| `rev app snapshot <target>` | The JavaScript, Electron, design and database analyses of one version, with a hash of every file, to compare later. Takes a few minutes on a large application |
 | `rev app diff <before> <after>` | What changed between two versions |
 | `rev ledger validate <ledger>` | Checks a feature ledger, its evidence and that it copies no text |
 | `rev ledger render <ledger> <output>` | Writes a ledger as Markdown |
