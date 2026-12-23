@@ -69,20 +69,21 @@ test("a value the back end would not receive is refused", async (t) => {
 });
 
 test("replies without plain text are shown or noted", async (t) => {
-  assert.equal((await ask(t, { tool: "structured" })).text, '{"functions":["main"]}');
-  assert.equal((await ask(t, { tool: "resource" })).text, "from a resource");
-  const image = await ask(t, { tool: "image" });
+  const [structured, resource, image] = await Promise.all([ask(t, { tool: "structured" }), ask(t, { tool: "resource" }), ask(t, { tool: "image" })]);
+  assert.equal(structured.text, '{"functions":["main"]}');
+  assert.equal(resource.text, "from a resource");
   assert.equal(image.text, "");
   assert.match(image.limitations.join("\n"), /cannot be shown here: image/);
   assert.match(image.limitations.join("\n"), /no text/);
 });
 
 test("errors from a back end are redacted", async (t) => {
-  for (const tool of ["fail", "crash"]) {
+  const check = async (tool: string): Promise<void> => {
     const error = await ask(t, { tool }).then(() => assert.fail("answered"), (reason: unknown) => describeError(reason));
     assert.equal(error.code, "backend_failed");
     assert.ok(!error.message.includes("ghp_"), error.message);
-  }
+  };
+  await Promise.all([check("fail"), check("crash")]);
   assert.doesNotMatch(describeError(new Error(`bad ${token}`)).message, /ghp_/);
 });
 
