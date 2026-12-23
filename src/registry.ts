@@ -1,7 +1,9 @@
 import { asarExtract, asarList } from "./asar/operations.ts";
 import type { Operation } from "./core/operation.ts";
 import { designTokens } from "./design/tokens.ts";
+import { electronIpc } from "./electron/ipc.ts";
 import { electronRuntime } from "./electron/operations.ts";
+import { electronSurface } from "./electron/surface.ts";
 import { jsInventory } from "./js/inventory.ts";
 import { ledgerDiff, ledgerParity, ledgerRender, ledgerValidate } from "./ledger/operations.ts";
 import { nativeBackends, nativeQuery } from "./native/operations.ts";
@@ -13,7 +15,11 @@ import { sqliteSources } from "./sqlite/sources.ts";
 export const operations: readonly Operation[] = [
   asarExtract,
   asarList,
+  electronIpc,
+  electronSurface,
+  designTokens,
   electronRuntime,
+  jsInventory,
   ledgerDiff,
   ledgerParity,
   ledgerRender,
@@ -22,8 +28,6 @@ export const operations: readonly Operation[] = [
   nativeQuery,
   peInspect,
   peScan,
-  designTokens,
-  jsInventory,
   sqliteSchema,
   sqliteSources,
 ];
