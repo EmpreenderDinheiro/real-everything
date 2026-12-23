@@ -55,19 +55,21 @@ async function checkHeader(policy: Policy, target: string): Promise<{ file: stri
 function readSchema(database: DatabaseSync, limitations: string[]) {
   const all = (sql: string, ...values: string[]): Record<string, unknown>[] => database.prepare(sql).all(...values);
   const pragma = (which: "user_version" | "application_id" | "page_size"): number => Number(all(`PRAGMA ${which}`)[0]?.[which] ?? 0);
-  // Only these columns: the schema table also holds SQL text. That of tables is read below,
-  // only to tell which are virtual and what they declare; none of it is returned.
-  const entries = all("SELECT type, name, tbl_name FROM sqlite_schema ORDER BY type, name");
-  // Not pragma_table_list: it compiles every view, and nested views take exponential time. For the same reason no
-  // pragma is run on a virtual table: connecting it can compile the view it takes its content from.
+  // SQLite reads these columns as text whatever type was stored in them, so they are read the same way here. The SQL
+  // of tables is used to tell what kind each is and what a virtual one declares; none of it is returned.
+  const entries = all("SELECT CAST(type AS TEXT) AS type, CAST(name AS TEXT) AS name, CAST(tbl_name AS TEXT) AS tbl_name FROM sqlite_schema ORDER BY 1, 2");
+  // Not pragma_table_list: it compiles every view, and nested views take exponential time. A pragma on a virtual table
+  // connects it, which can compile the view it takes its content from. So pragmas run only on what is plainly an
+  // ordinary table: one declared with `CREATE TABLE`.
+  const ordinary = new Set<string>();
   const virtual = new Map<string, { module: string | null; columns: { name: string; type: string }[] }>();
   const shadows = new Set<string>();
-  for (const row of all("SELECT name, rootpage, sql FROM sqlite_schema WHERE type = 'table'")) {
+  for (const row of all("SELECT CAST(name AS TEXT) AS name, CAST(sql AS TEXT) AS sql FROM sqlite_schema WHERE CAST(type AS TEXT) = 'table'")) {
     const table = String(row["name"]);
     const sql = String(row["sql"]);
-    // The first two words decide, not whether the rest can be read; nor does a virtual table have pages of its own.
-    const [first, second] = tokenize(sql).filter((token) => token.type === "word");
-    if (!(first?.text.toLowerCase() === "create" && second?.text.toLowerCase() === "virtual") && Number(row["rootpage"]) !== 0) continue;
+    const [first, second] = tokenize(sql).filter((token) => token.type === "word").map((token) => token.text.toLowerCase());
+    if (first === "create" && second === "table") ordinary.add(table);
+    if (first !== "create" || second !== "virtual") continue;
     const statement = readDdl(sql)[0];
     const module = statement?.kind === "virtual-table" ? statement.module.toLowerCase() : null;
     virtual.set(table, { module, columns: statement?.kind === "virtual-table" ? statement.columns : [] });
@@ -84,6 +86,7 @@ function readSchema(database: DatabaseSync, limitations: string[]) {
     }
   };
 
+  let unread = 0;
   const tables = entries
     .filter((entry) => entry["type"] === "table" && !String(entry["name"]).startsWith("sqlite_"))
     .map((entry) => {
@@ -92,6 +95,10 @@ function readSchema(database: DatabaseSync, limitations: string[]) {
       if (declared) {
         const { module, columns } = declared;
         return { name: name(table), kind: "virtual", ...(module === null ? {} : { module: name(module) }), columns: columns.map((column) => ({ name: name(column.name), type: column.type })), indexes: [], foreignKeys: [] };
+      }
+      if (!ordinary.has(table)) {
+        unread += 1;
+        return { name: name(table), kind: "unknown", columns: [], indexes: [], foreignKeys: [] };
       }
       return {
         name: name(table),
@@ -121,6 +128,8 @@ function readSchema(database: DatabaseSync, limitations: string[]) {
         })),
       };
     });
+
+  if (unread > 0) limitations.push(`${unread} tables are listed as unknown, without columns or indexes: their declaration does not start with CREATE TABLE or CREATE VIRTUAL TABLE.`);
 
   return {
     userVersion: pragma("user_version"),

@@ -225,3 +225,33 @@ test("a virtual table with a non-ASCII name and a false root page is still not c
   assert.ok(Date.now() - started < 3000, `${Date.now() - started} ms`);
   assert.equal(data.tables.find((row: any) => row.name.startsWith("s")).kind, "virtual");
 });
+
+/** A database whose deep view takes many seconds to compile, with its schema table then rewritten. */
+async function crafted(t: Parameters<typeof tempDir>[0], rewrite: string): Promise<{ tables: any[]; limitations: string[]; elapsed: number }> {
+  const file = path.join(await tempDir(t), "crafted.db");
+  const database = new DatabaseSync(file, { defensive: false } as ConstructorParameters<typeof DatabaseSync>[1]);
+  database.exec('CREATE TABLE t (a); CREATE TABLE stored (a); CREATE TABLE other (a); CREATE VIEW deep AS SELECT a FROM t; CREATE VIRTUAL TABLE search USING fts4(content="deep")');
+  database.exec("DROP VIEW deep; CREATE VIEW v0 AS SELECT a FROM t");
+  for (let i = 0; i < 14; i += 1) database.exec(`CREATE VIEW v${i + 1} AS SELECT x.a a FROM v${i} x, v${i} y`);
+  database.exec(`CREATE VIEW deep AS SELECT a FROM v14; PRAGMA writable_schema = ON; ${rewrite}`);
+  database.close();
+  const started = Date.now();
+  const { data, limitations } = (await sqliteSchema.run({ target: file }, context)) as Result;
+  return { tables: data.tables, limitations, elapsed: Date.now() - started };
+}
+
+test("SQL stored as a BLOB is read as SQLite reads it", async (t) => {
+  const { tables, elapsed } = await crafted(t, "UPDATE sqlite_schema SET sql = CAST(sql AS BLOB), rootpage = iif(name = 'search', 2, rootpage) WHERE name IN ('search', 'stored')");
+  assert.ok(elapsed < 3000, `${elapsed} ms`);
+  const table = new Map<string, any>(tables.map((row: any) => [row.name, row]));
+  assert.equal(table.get("search").kind, "virtual");
+  assert.deepEqual([table.get("stored").kind, table.get("stored").columns.length], ["table", 1]);
+});
+
+test("only a plain CREATE TABLE is connected; anything else is listed with a note", async (t) => {
+  const { tables, limitations, elapsed } = await crafted(t, "UPDATE sqlite_schema SET sql = 'CREATE TEMP TABLE other(a)' WHERE name = 'other'");
+  assert.ok(elapsed < 3000, `${elapsed} ms`);
+  const other = tables.find((row: any) => row.name === "other");
+  assert.deepEqual([other.kind, other.columns], ["unknown", []]);
+  assert.ok(limitations.some((line) => line.includes("listed as unknown")));
+});

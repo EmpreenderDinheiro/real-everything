@@ -257,3 +257,26 @@ test("a modifier read some other way leaves the modifiers out", async (t) => {
   const found = Object.fromEntries(data.strings.shortcuts.map((r: any) => [r.key, r.modifiers ?? "absent"]));
   assert.deepEqual(found, { s: "absent", t: "absent", u: ["shift"] });
 });
+
+test("a modifier read elsewhere in the expression leaves the modifiers out", async (t) => {
+  const { data } = await inventory(t, {
+    "a.js": `
+      e.metaKey && (e.key === "k" ? x() : y());
+      e.ctrlKey ? e.key === "m" && x() : y();
+      e.altKey && run(e.key === "n");
+      const { metaKey } = e; metaKey && e.key === "p" && x();
+      e.key === "o" && x();
+      if (e.shiftKey) { e.key === "q" && x(); }
+    `,
+  });
+  const found = Object.fromEntries(data.strings.shortcuts.map((r: any) => [r.key, r.modifiers ?? "absent"]));
+  assert.deepEqual(found, { k: "absent", m: "absent", n: "absent", p: "absent", o: [], q: [] });
+});
+
+test("many key tests beside one another stay linear", async (t) => {
+  const started = Date.now();
+  const list = 'e.key === "a", '.repeat(20_000);
+  const { data } = await inventory(t, { "a.js": `x([${list}0]);` });
+  assert.ok(Date.now() - started < 10_000, `${Date.now() - started} ms`);
+  assert.equal(data.files[0].status, "parsed");
+});

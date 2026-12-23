@@ -193,3 +193,24 @@ test("mixed selector lists, & on the root, unset and inherit", async (t) => {
   assert.deepEqual([values(data.spacing), values(data.typography.weights)], [["3px"], []]);
   assert.ok(!data.customProperties.some((p: any) => /^(?:unset|inherit)$/.test(p.value)));
 });
+
+test("outer themes are combined once, not for every inner rule", async (t) => {
+  const level = `${Array.from({ length: 32 }, (_, index) => `&[data-theme=t${index}]`).join(",")}{`;
+  const css = `${level.replaceAll("&", "")}${level.repeat(30)}${".x{padding:1px}".repeat(8000)}${"}".repeat(31)}`;
+  const started = Date.now();
+  const { data } = await tokens(t, { "a.css": css });
+  assert.ok(Date.now() - started < 8000, `${Date.now() - started} ms`);
+  assert.equal(data.spacing[0].count, 8000);
+});
+
+test("deeply nested conditions are cut and shared", async (t) => {
+  const open = `@media (min-width: ${"9".repeat(190)}px){`;
+  const css = `${open.repeat(1000)}${":root{--a:1px;padding:var(--a)}".repeat(3000)}${"}".repeat(1000)}`;
+  const started = Date.now();
+  const { data } = await tokens(t, { "a.css": css });
+  assert.ok(Date.now() - started < 8000, `${Date.now() - started} ms`);
+  assert.equal(data.spacing[0].count, 3000);
+  const nested = await tokens(t, { "a.css": `${Array.from({ length: 20 }, (_, i) => `@media p${i}{`).join("")}:root{--b:2px}${"}".repeat(20)}` });
+  const scope = nested.data.customProperties[0].scope;
+  assert.ok(scope.includes("p7") && !scope.includes("p8") && scope.endsWith("…"), scope);
+});

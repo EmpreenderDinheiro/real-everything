@@ -123,28 +123,55 @@ function themesOf(rule: Rule): SelectorThemes {
   return found;
 }
 
-export function placeOf(rule: postcss.Container | postcss.Document | undefined): Place {
-  /** Nearest first: a nested rule takes its theme from the rules around it. */
-  const chain: SelectorThemes[] = [];
-  let scheme = "";
-  const conditions: string[] = [];
-  for (let node = rule; node && node.type !== "root"; node = node.parent) {
-    if (node.type === "atrule") {
-      const at = node as AtRule;
-      const found = /prefers-color-scheme\s*:\s*(dark|light)/i.exec(at.params)?.[1];
-      if (found) scheme = found.toLowerCase();
-      else if ((/^(?:media|container)$/i.test(at.name) && !/^\s*(?:screen|all)\s*$/i.test(at.params)) || (/^supports$/i.test(at.name) && /(?:^|[\s(])not[\s(]/i.test(at.params))) conditions.push(`@${at.name.toLowerCase()} ${at.params.slice(0, 200)}`);
-    } else if (node.type === "rule" && chain.length < 32) chain.push(themesOf(node as Rule));
+/** What a block inherits from the ones around it. */
+interface Level {
+  place: Place;
+  /** The theme of the nearest rule that names one. */
+  named: string | null;
+  ruled: boolean;
+  conditions: number;
+}
+
+const OUTSIDE: Level = { place: { themes: [":root"], lookup: ":root", condition: "", scheme: "" }, named: null, ruled: false, conditions: 0 };
+/** Each block is worked out once, from its parent: repeating the outer levels for every inner rule is quadratic. */
+const levels = new WeakMap<object, Level>();
+const MAX_CONDITIONS = 8;
+
+function levelInside(outer: Level, node: postcss.Container | postcss.Document): Level {
+  if (node.type === "atrule") {
+    const at = node as AtRule;
+    const scheme = /prefers-color-scheme\s*:\s*(dark|light)/i.exec(at.params)?.[1]?.toLowerCase();
+    // The outermost colour scheme is the one that counts.
+    if (scheme) return outer.place.scheme === "" ? { ...outer, place: { ...outer.place, scheme } } : outer;
+    const conditional = (/^(?:media|container)$/i.test(at.name) && !/^\s*(?:screen|all)\s*$/i.test(at.params)) || (/^supports$/i.test(at.name) && /(?:^|[\s(])not[\s(]/i.test(at.params));
+    if (!conditional || outer.conditions > MAX_CONDITIONS) return outer;
+    const next = outer.conditions === MAX_CONDITIONS ? "…" : `@${at.name.toLowerCase()} ${at.params.slice(0, 200)}`;
+    const condition = outer.place.condition === "" ? next : `${outer.place.condition} ${next}`;
+    return { ...outer, conditions: outer.conditions + 1, place: { ...outer.place, condition } };
   }
-  // From the outermost rule in: a rule inside another is about part of the page, unless `&` keeps it on the root.
-  let themes = chain.at(-1)?.roots ?? [":root"];
-  for (let index = chain.length - 2; index >= 0 && themes.length > 0; index -= 1) {
-    const { nested } = chain[index] as SelectorThemes;
-    themes = [...new Set(themes.flatMap((outer) => nested.map((name) => name ?? outer)))].slice(0, MAX_THEMES);
+  if (node.type !== "rule") return outer;
+  const own = themesOf(node as Rule);
+  // A rule inside another is about part of the page, unless `&` keeps it on the root.
+  let themes = own.roots;
+  if (outer.ruled) {
+    themes = own.nested.length === 0 ? [] : [...new Set(outer.place.themes.flatMap((theme) => own.nested.map((name) => name ?? theme)))].slice(0, MAX_THEMES);
   }
-  const lookup = chain.find((level) => level.lookup !== null)?.lookup ?? ":root";
+  const named = own.lookup ?? outer.named;
   // A list such as `:root, [data-theme=ocean]` is the base theme as well.
-  return { themes, lookup: themes.includes(":root") ? ":root" : lookup, condition: conditions.reverse().join(" "), scheme };
+  const lookup = themes.includes(":root") ? ":root" : (named ?? ":root");
+  return { ...outer, named, ruled: true, place: { ...outer.place, themes, lookup } };
+}
+
+export function placeOf(rule: postcss.Container | postcss.Document | undefined): Place {
+  const pending: (postcss.Container | postcss.Document)[] = [];
+  let level: Level | undefined;
+  for (let node = rule; node && node.type !== "root" && !(level = levels.get(node)); node = node.parent) pending.push(node);
+  level ??= OUTSIDE;
+  for (let index = pending.length - 1; index >= 0; index -= 1) {
+    const node = pending[index] as postcss.Container | postcss.Document;
+    levels.set(node, (level = levelInside(level, node)));
+  }
+  return level.place;
 }
 
 const schemed = (scheme: string, theme: string): string => (scheme === "" ? theme : `prefers-color-scheme: ${scheme} ${theme}`);
@@ -499,7 +526,7 @@ export const designTokens = defineOperation({
         if (blocks.length === 0) continue;
         const sheet: Sheet = { path: entry.path, bytes: entry.size, rules: 0, declarations: 0, customProperties: 0, status: "parsed" };
         files.push(sheet);
-        const rules = new WeakMap<object, { place: Place; context: Context }>();
+        const rules = new WeakMap<object, { place: Place; context: Context; properties?: Set<string> }>();
         const owned = new WeakMap<object, Map<string, string>>();
         for (const block of blocks) {
           let root: postcss.Root;
@@ -571,7 +598,8 @@ export const designTokens = defineOperation({
                     names.set(property, value);
                   }
                   const twin = TWINS.get(property);
-                  if (property.startsWith("--tw-") && !(twin && parent.nodes?.some((child) => child.type === "decl" && child.prop === twin))) uses.push({ property, value, context, evidence });
+                  if (twin) rule.properties ??= new Set(parent.nodes?.map((child) => (child.type === "decl" ? child.prop : "")));
+                  if (property.startsWith("--tw-") && !(twin && rule.properties?.has(twin))) uses.push({ property, value, context, evidence });
                 } else uses.push({ property, value, context, evidence });
               }
             });
